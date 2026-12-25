@@ -24,14 +24,19 @@ export async function checkDocker(signal) {
 
 // Build with only the repository's locked dependency manifests. PR source is unpacked
 // later inside a disposable container sharing only the test database's loopback.
-const imageRecipe = `
+export function imageRecipe(profile) {
+  // Older dashboard fixtures look for the macOS executable before falling back to
+  // a downloaded browser. Point that path at the container's Chromium as well.
+  const browser = '/Applications/Google Chrome.app/Contents/MacOS';
+  return `
 FROM node:24-bookworm-slim
 ${
-  settings.checks.includes('test:ui')
-    ? `RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-liberation ca-certificates && rm -rf /var/lib/apt/lists/*
+  profile.checks.includes('test:ui')
+    ? `RUN apt-get update && apt-get install -y --no-install-recommends ${profile.selfDevelopment ? 'git ' : ''}chromium fonts-liberation ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /opt/google/chrome && ln -s /usr/bin/chromium /opt/google/chrome/chrome`
     : ''
 }
+${profile.selfDevelopment ? `RUN mkdir -p "${browser}" && ln -s /usr/bin/chromium "${browser}/Google Chrome"` : ''}
 RUN mkdir /work && chown node:node /work
 WORKDIR /work
 COPY --chown=node:node . .
@@ -39,6 +44,7 @@ USER node
 RUN npm ci --ignore-scripts --no-audit --no-fund && npm cache clean --force
 ENV NEXT_TELEMETRY_DISABLED=1 CI=1 PGHOST=127.0.0.1 PGDATABASE=automation PGUSER=automation PGPASSWORD=ephemeral-local-check
 `;
+}
 export async function localChecks(item, { signal, minutes = 25, progress = () => {} } = {}) {
   const { head, base, number, path: cwd } = item;
   check(/^[0-9a-f]{40}$/.test(head), 'Expected a full commit SHA for local checks');
@@ -78,7 +84,7 @@ export async function localChecks(item, { signal, minutes = 25, progress = () =>
         (s) => /^(?:[a-zA-Z0-9_@.-]+\/)*package\.json$/.test(s) && !s.startsWith('-') && !s.includes('..'),
       );
     await exec('tar', ['-xf', source, '-C', deps, 'package-lock.json', ...manifests]);
-    await docker(['build', '--iidfile', id, '-f', '-', deps], { input: imageRecipe });
+    await docker(['build', '--iidfile', id, '-f', '-', deps], { input: imageRecipe(settings) });
     const image = readFileSync(id, 'utf8').trim();
     check(/^sha256:[0-9a-f]{64}$/.test(image), 'Missing test image');
     if (settings.postgres) {

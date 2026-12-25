@@ -9,7 +9,7 @@ import { usageClient, readPower, selectModels, monitor } from './budget-monitor.
 import { Github, check, web } from './github.mjs';
 import { Workspace } from './workspace.mjs';
 import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
-import { processIssue } from './workflow.mjs';
+import { claimDigest, processIssue } from './workflow.mjs';
 import { recordActivity, worker } from './worker.mjs';
 import { names, prefix, eligibility, select } from './issue-selector.mjs';
 import { controlStatus, gate, protocol, resumeReport, unfinished } from './run-controls.mjs';
@@ -49,7 +49,7 @@ async function queue(gh, n) {
   const why = eligibility(issue, new Map(issues.map((i) => [i.number, i])));
   check(!why, why);
   await gh.setState(n, 'ready', states.length ? 'needs-input' : null);
-  info('Queued ' + web + '/issues/' + n);
+  info('Queued ' + (gh.localIssues ? 'local issue #' + n : web + '/issues/' + n));
 }
 
 export async function work(
@@ -108,6 +108,8 @@ export async function work(
       if (pending) {
         item = pending;
         issue = await gh.issue(item.number);
+        if (item.stage === 'claim' && !item.checkpoint?.scope)
+          check(item.claim === claimDigest(issue), 'Missing or changed claim. Inspect the saved run.');
         item.status = 'running';
         delete item.reason;
         item.activity = null;
@@ -125,7 +127,14 @@ export async function work(
           issue = await gh.issue(item.number);
           if (boundary(true)) return 'Stopped after issue';
           recovering = true;
-        } else item = { number: issue.number, title: issue.title, status: 'running', stage: 'claim' };
+        } else
+          item = {
+            number: issue.number,
+            title: issue.title,
+            status: 'running',
+            stage: 'claim',
+            claim: claimDigest(issue),
+          };
         report.items.push(item);
       }
       save();
@@ -186,6 +195,15 @@ export async function work(
   }
 }
 
+export function checkLaunch(mode, prior, selfDevelopment = settings.selfDevelopment) {
+  check(!selfDevelopment || mode !== 'recover', 'Self-development requires explicit Resume');
+  if (prior && !prior.finished) {
+    check(prior.protocol === protocol, 'Incompatible checkpoint. Inspect the saved run.');
+    check(prior.binding === fingerprint, 'Restore the saved profile before resuming');
+    check(mode === 'resume' || mode === 'recover', 'Resume the saved run first');
+  }
+}
+
 async function main(config) {
   if (config.mode === 'help') return console.log(help);
   if (config.mode === 'report') return console.log(summary(latest()));
@@ -207,13 +225,9 @@ async function main(config) {
   try {
     if (live) {
       const prior = lastRun();
-      check(
-        !prior || prior.finished || prior.binding === fingerprint,
-        'Restore the saved profile before resuming',
-      );
+      checkLaunch(config.mode, prior);
       const state = controlStatus(prior, false, commands.read);
       if (state.mode !== 'idle') {
-        check(!config.resumeIssue, 'Resume the saved run first');
         report = resumeReport(prior, state, config.mode === 'recover');
         config = report.config;
         if (state.after) commands.write(report.session, 'after');
@@ -305,7 +319,7 @@ async function main(config) {
       await gh.init();
       return info('Automation labels verified');
     }
-    if (config.mode !== 'doctor') await gh.requireLabels();
+    if (config.mode !== 'doctor' || !gh.local) await gh.requireLabels();
     if (config.mode === 'queue') return await queue(gh, config.queue);
     if (config.mode === 'plan') {
       const plan = select(withRebases(await gh.issues()), new Set(), config.order);
@@ -339,7 +353,13 @@ async function main(config) {
       }
     }
     if (config.mode === 'doctor') {
-      info('GitHub, labels and remote verified. ' + JSON.stringify(selectModels(await usage.models())));
+      info(
+        (settings.localIssues
+          ? 'Local issues and main verified. '
+          : gh.local
+            ? 'GitHub reads and remote verified. '
+            : 'GitHub, labels and remote verified. ') + JSON.stringify(selectModels(await usage.models())),
+      );
       const { battery, onAC } = await usage.power();
       const source = onAC ? 'AC power' : 'battery limit active';
       info(`Weekly remaining ${await usage.read()}%, battery ${battery}% (${source})`);

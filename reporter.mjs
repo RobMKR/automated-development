@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { constants, openSync, closeSync, fstatSync } from 'node:fs';
 import { parseEnv } from 'node:util';
+import { createRequire } from 'node:module';
 import { check, web } from './github.mjs';
 import { controlStatus, intentFile, protocol } from './run-controls.mjs';
 import { threadMessage } from './slack-threads.mjs';
@@ -87,18 +88,41 @@ export function requestControl(action, id) {
   );
   commands.write(state.id, action);
 }
+// SQLite releases the exclusive lock even on a crash. Keep the PID marker for
+// controls and compatibility with existing dashboard processes.
+export function claimWriter(dir) {
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+  const db = new DatabaseSync(join(dir, 'writer.sqlite'));
+  try {
+    db.exec('BEGIN EXCLUSIVE');
+    return () => db.close();
+  } catch (error) {
+    db.close();
+    throw Error('Unable to acquire the exclusive runner lock', { cause: error });
+  }
+}
 export function acquire(control, current = () => undefined) {
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  check(!running(), 'Another Automation run is active');
-  if (existsSync(lock)) unlinkSync(lock);
-  writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
-  if (existsSync(stopFile)) unlinkSync(stopFile);
+  const unlock = claimWriter(home);
+  try {
+    check(!running(), 'Another Automation run is active');
+    if (existsSync(lock)) unlinkSync(lock);
+    writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+    if (existsSync(stopFile)) unlinkSync(stopFile);
+  } catch (error) {
+    unlock();
+    throw error;
+  }
   const timer = setInterval(() => {
     if (existsSync(stopFile) || commands.read(current()) === 'stop') control.abort(Error('Stop requested'));
   }, 1000);
   return () => {
     clearInterval(timer);
-    unlinkSync(lock);
+    try {
+      if (readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock);
+    } finally {
+      unlock();
+    }
   };
 }
 export function persist(report) {

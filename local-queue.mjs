@@ -1,5 +1,13 @@
-import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  unlinkSync,
+  readdirSync,
+  realpathSync,
+  lstatSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { settings, stateDir } from './settings.mjs';
 import { Github, check } from './github.mjs';
 import { prefix, names } from './issue-selector.mjs';
@@ -24,7 +32,9 @@ export class LocalQueue extends Github {
     try {
       const record = JSON.parse(readFileSync(this.file(i.number), 'utf8'));
       check(
-        ['ready', 'running', 'review', 'blocked', 'needs-input', 'reviewed'].includes(record.state),
+        ['ready', 'running', 'review', 'blocked', 'needs-input', 'reviewed', 'human-review'].includes(
+          record.state,
+        ),
         'Unknown local status',
       );
       labels.push({ name: prefix + record.state });
@@ -72,5 +82,62 @@ export class LocalQueue extends Github {
     return ref;
   }
 }
+// Local issue files supply scope only. They never carry queue authorization.
+export class FileQueue extends LocalQueue {
+  localIssues = true;
+  async api() {
+    throw Error('Local issues cannot use the GitHub API');
+  }
+  async preflight() {
+    await this.issues();
+  }
+  async list(path) {
+    check(['labels', 'pulls?state=open'].includes(path), 'Unexpected local issue request');
+    return [];
+  }
+  async comments() {
+    return [];
+  }
+  async issues() {
+    const dir = join(dirname(this.dir), 'issues');
+    check(realpathSync(dir) === dir, 'Unexpected issue directory');
+    return readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .map((file) => {
+        const path = join(dir, file);
+        const stat = lstatSync(path);
+        check(
+          /^[1-9]\d{0,7}\.json$/.test(file) && stat.isFile() && stat.size <= 64000,
+          'Expected a local issue named NUMBER.json',
+        );
+        const { title, body } = JSON.parse(readFileSync(path, 'utf8'));
+        check(
+          typeof title === 'string' &&
+            title.trim() &&
+            title.length <= 200 &&
+            typeof body === 'string' &&
+            body.trim(),
+          'Expected local issue title and body',
+        );
+        return this.project({
+          number: parseInt(file, 10),
+          title,
+          body,
+          labels: [],
+          state: 'open',
+          created_at: stat.birthtime.toISOString(),
+        });
+      });
+  }
+  async issue(n) {
+    const issue = (await this.issues()).find((i) => i.number === n);
+    check(issue, 'Local issue unavailable');
+    return issue;
+  }
+}
 export const client = (signal) =>
-  settings.delivery === 'local' ? new LocalQueue(signal) : new Github(signal);
+  settings.localIssues
+    ? new FileQueue(signal)
+    : settings.delivery === 'local'
+      ? new LocalQueue(signal)
+      : new Github(signal);

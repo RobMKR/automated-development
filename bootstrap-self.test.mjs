@@ -1,0 +1,270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { settings, fingerprint } from './settings.mjs';
+import { validate } from './profile.mjs';
+import { allowedFile } from './workspace.mjs';
+import { workerEnvironment } from './worker.mjs';
+import { run } from './process.mjs';
+import { imageRecipe } from './local-checks.mjs';
+import { checkLaunch } from './runner.mjs';
+import { options } from './options.mjs';
+import { protocol } from './run-controls.mjs';
+import { FileQueue, LocalQueue } from './local-queue.mjs';
+import { claimWriter } from './reporter.mjs';
+import { processIssue } from './workflow.mjs';
+
+const self = {
+  ...settings,
+  selfDevelopment: true,
+  delivery: 'local',
+  merge: false,
+  postgres: false,
+  checks: ['test', 'test:ui'],
+  strict: false,
+  project: undefined,
+  slack: undefined,
+};
+
+function scratch(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'self-test-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('offline CLI prepares one independent clone and never activates a profile', (t) => {
+  const root = scratch(t);
+  const env = {
+    PATH: process.env.PATH,
+    HOME: root,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ALLOW_PROTOCOL: 'file',
+    NODE_TEST_CONTEXT: 'fixture',
+  };
+  const exec = (cwd, cmd, ...args) =>
+    execFileSync(cmd, args, { cwd, env, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const git = (...args) => exec(root, 'git', ...args);
+  const prepare = (...args) => exec(root, process.execPath, 'cli.mjs', 'bootstrap-self', ...args);
+  for (const file of [
+    'cli.mjs',
+    'bootstrap-self.mjs',
+    'profile.mjs',
+    'process.mjs',
+    'package.json',
+    'package-lock.json',
+  ])
+    copyFileSync(join(import.meta.dirname, file), join(root, file));
+  git('init', '-b', 'main');
+  git('remote', 'add', 'origin', 'git@github.com:example/fixture.git');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Base');
+  writeFileSync(join(root, '.env'), 'FAKE=local-only');
+  writeFileSync(join(root, 'package-lock.json'), 'uncommitted');
+  assert.throws(() => prepare('--direct'), /Unknown option/);
+  assert.throws(() => prepare('--port', '80'), /Invalid port/);
+  assert.match(prepare(), /Offline only/);
+  const folder = join(root, '.profiles', 'self');
+  const path = join(folder, 'pending.json');
+  const draft = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(draft.repo, 'example/fixture');
+  assert.equal(draft.port, 47834);
+  assert.equal(draft.delivery, 'local');
+  assert.equal(draft.merge, false);
+  assert.equal(draft.selfDevelopment, true);
+  assert.deepEqual(draft.checks, ['test', 'test:ui']);
+  assert.equal(statSync(path).mode & 0o077, 0);
+  assert.equal(existsSync(join(draft.checkout, '.env')), false);
+  assert.equal(statSync(join(draft.checkout, '.git')).isDirectory(), true);
+  assert.equal(exec(draft.checkout, 'git', 'rev-parse', 'HEAD'), git('rev-parse', 'main'));
+  assert.notEqual(readFileSync(join(draft.checkout, 'package-lock.json'), 'utf8'), 'uncommitted');
+  exec(draft.checkout, 'git', 'branch', 'candidate');
+  assert.equal(git('branch', '--list', 'candidate'), '');
+  assert.match(prepare(), /Offline only/);
+  assert.match(exec(draft.checkout, 'git', 'branch', '--list', 'candidate'), /candidate/);
+  assert.throws(() => prepare('--port', '49000'), /differs/);
+  assert.throws(() => prepare('--bind'), /test context/);
+  assert.equal(existsSync(join(root, '.profiles', 'self.json')), false);
+  writeFileSync(path, JSON.stringify({ ...draft, merge: true }));
+  assert.throws(() => prepare(), /differs/);
+  writeFileSync(path, JSON.stringify(draft));
+  assert.throws(() => prepare('--local', '--bind'), /Choose local/);
+  assert.match(prepare('--local'), /Local self-development ready/);
+  assert.match(prepare('--local'), /Local self-development ready/);
+  const active = JSON.parse(readFileSync(join(root, '.profiles', 'self.json'), 'utf8'));
+  assert.equal(active.localIssues, true);
+  assert.equal(active.account, undefined);
+  assert.throws(() => validate({ ...active, delivery: 'direct' }));
+  assert.throws(() => validate({ ...active, selfDevelopment: undefined }));
+});
+
+test('local task files cannot authorize themselves or access GitHub', async (t) => {
+  const root = scratch(t);
+  const dir = join(root, 'issues');
+  mkdirSync(dir);
+  const state = join(root, 'state');
+  mkdirSync(state);
+  const gh = new FileQueue(undefined, state);
+  const task = { title: 'Example', body: 'Verify', labels: [{ name: 'automation:ready' }] };
+  writeFileSync(join(dir, '1.json'), JSON.stringify(task));
+  assert.deepEqual((await gh.issue(1)).labels, []);
+  await assert.rejects(gh.queuedByOwner(1));
+  await gh.setState(1, 'ready', null);
+  await gh.queuedByOwner(1);
+  await assert.rejects(gh.api('user'), /cannot use/);
+  await assert.rejects(gh.api('pulls', 'POST'), /cannot use/);
+  await assert.rejects(gh.issue(2), /unavailable/);
+  writeFileSync(join(dir, 'bad.json'), '{}');
+  await assert.rejects(gh.issues(), /NUMBER.json/);
+});
+
+test('a second writer cannot take the first runner lock', (t) => {
+  const dir = scratch(t);
+  const unlock = claimWriter(dir);
+  assert.throws(() => claimWriter(dir), /exclusive runner lock/);
+  unlock();
+  claimWriter(dir)();
+});
+
+test('only local self profiles can use the candidate layout and both mandatory checks', (t) => {
+  validate(self);
+  for (const edit of [
+    { delivery: 'direct' },
+    { merge: true },
+    { publicDelivery: true },
+    { project: settings.project },
+    { slack: settings.slack },
+    { checks: ['test'] },
+    { checks: ['test:ui', 'test'] },
+  ])
+    assert.throws(() => validate({ ...self, ...edit }), /Self-development/);
+  assert.equal(allowedFile('runner.mjs'), false);
+  assert.equal(allowedFile('public/app.js'), false);
+  t.after(() => delete settings.selfDevelopment);
+  settings.selfDevelopment = true;
+  for (const path of [
+    'runner.mjs',
+    'issue-order.test.mjs',
+    'public/app.js',
+    'public/index.html',
+    'public/style.css',
+    'public/icon.svg',
+    'PLAN.md',
+    'README.md',
+  ])
+    assert.ok(allowedFile(path), path);
+  for (const path of [
+    '../runner.mjs',
+    '.profiles/self.json',
+    '.github/workflows/test.yml',
+    '.env',
+    'package.json',
+    'package-lock.json',
+    'config.json',
+    'roles/Astra.md',
+    'public/other.js',
+    'test.config.mjs',
+    'public/../app.js',
+    'src/other.ts',
+  ])
+    assert.equal(allowedFile(path), false, path);
+  assert.match(imageRecipe(self), /git chromium/);
+  assert.doesNotMatch(imageRecipe({ checks: ['test'] }), /git chromium/);
+});
+
+test('agent subprocess does not inherit unrelated credentials or runtime overrides', async (t) => {
+  const key = 'AUTOMATION_TEST_UNRELATED_TOKEN';
+  process.env[key] = 'fixture';
+  t.after(() => delete process.env[key]);
+  const env = workerEnvironment({ ...process.env, GH_TOKEN: 'fake', NODE_OPTIONS: '--version' });
+  assert.equal(env.GH_TOKEN, undefined);
+  assert.equal(env.NODE_OPTIONS, undefined);
+  assert.equal(
+    await run(process.execPath, ['-p', 'Boolean(process.env.' + key + ')'], {
+      inheritEnv: false,
+      env,
+    }),
+    'false',
+  );
+});
+
+test('start cannot restore saved merge authority and self recovery must be explicit', () => {
+  const saved = { protocol, binding: fingerprint, session: 'previous', suspended: 'stopped' };
+  assert.throws(() => checkLaunch(options(['--draft-only']).mode, saved), /Resume/);
+  assert.throws(() => checkLaunch('resume', { ...saved, protocol: 99 }), /Incompatible/);
+  assert.throws(() => checkLaunch('recover', saved, true), /explicit Resume/);
+  assert.throws(() => options(['--resume', '--draft-only']), /saved settings/);
+  checkLaunch('resume', saved, true);
+  checkLaunch('run', { ...saved, finished: 'done' }, true);
+});
+
+test('local candidate reaches human review after both checks and cannot publish', async (t) => {
+  const before = { ...settings };
+  Object.assign(settings, self);
+  t.after(() => {
+    Object.assign(settings, before);
+    delete settings.selfDevelopment;
+  });
+  const gh = new LocalQueue(undefined, scratch(t));
+  const issue = { number: 7, title: 'Improve status', body: 'Show status', state: 'open', labels: [] };
+  gh.issue = async () => gh.project(issue);
+  gh.list = gh.comments = async () => [];
+  await gh.setState(7, 'ready', null);
+  const stages = [];
+  const ctx = {
+    gh,
+    config: { autoMerge: true },
+    refresh() {},
+    save() {},
+    workspace: {
+      create(item) {
+        item.base = 'a'.repeat(40);
+      },
+      publish(item) {
+        item.head = 'b'.repeat(40);
+        return ['runner.mjs'];
+      },
+      currentMain(item) {
+        return item.base;
+      },
+      test(item) {
+        stages.push('test', 'test:ui');
+        return { head: item.head, state: 'passed', steps: ['npm run test', 'npm run test:ui'] };
+      },
+    },
+    worker(stage) {
+      stages.push(stage);
+      return {
+        status: { triage: 'READY', implement: 'IMPLEMENTED', review: 'APPROVE' }[stage],
+        report: 'OK',
+      };
+    },
+  };
+  const queued = await gh.issue(7);
+  issue.state = 'closed';
+  await assert.rejects(processIssue({ number: 7 }, queued, ctx), /before claim/);
+  assert.deepEqual(stages, []);
+  issue.state = 'open';
+  const item = { number: 7 };
+  await processIssue(item, queued, ctx);
+  assert.deepEqual(stages, ['triage', 'implement', 'test', 'test:ui', 'review']);
+  assert.equal(item.status, 'human-review');
+  assert.match(item.reason, /Human approval/);
+  assert.equal((await gh.issue(7)).labels[0].name, 'automation:human-review');
+  assert.equal(item.pr, undefined);
+  assert.equal(item.merge, undefined);
+  assert.ok(item.handoffs.every((h) => h.local));
+});

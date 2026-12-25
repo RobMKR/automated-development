@@ -83,6 +83,8 @@ export function options(args) {
   );
   if (modes.length > 1 || (v.hours !== undefined && v.minutes !== undefined))
     throw Error('Choose one mode and one time limit');
+  if ((v.resume || v.recover) && Object.keys(v).length !== 1)
+    throw Error('Resume uses saved settings. Remove conflicting run options.');
   const rebase = v['queue-rebase'];
   if (rebase !== undefined && !/^[1-9]\d{0,7}@[a-f0-9]{40}$/.test(rebase))
     throw Error('Expected --queue-rebase NUMBER@HEAD');

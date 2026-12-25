@@ -99,6 +99,7 @@ test('control CLI flags are mutually exclusive', () => {
 });
 
 import { work } from './runner.mjs';
+import { claimDigest } from './workflow.mjs';
 const task = (number) => ({
   number,
   title: 'Task ' + number,
@@ -149,6 +150,17 @@ test('resume goes to the saved worktree before queue selection even at the issue
   });
   assert.equal(result, 'Issue limit reached');
   assert.equal(report.items.length, 2);
+});
+test('an interruption before first scope capture cannot adopt a closed or changed claim', async () => {
+  for (const edit of [{ state: 'closed' }, { title: 'Different task' }, { body: 'Changed scope' }]) {
+    const { report, run, gh } = batch();
+    report.items.push({ number: 1, status: 'running', stage: 'claim', claim: claimDigest(task(1)) });
+    gh.issue = async () => ({ ...task(1), ...edit });
+    await assert.rejects(
+      run(() => assert.fail('must not run')),
+      /changed claim/,
+    );
+  }
 });
 test('a requested pause unwinds at a boundary, preserving the task and blockers', async () => {
   const { report, run } = batch();

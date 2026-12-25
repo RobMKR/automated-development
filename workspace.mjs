@@ -1,4 +1,4 @@
-import { settings, name as repoName, fixture } from './settings.mjs';
+import { settings, name as repoName, fixture, stateDir } from './settings.mjs';
 import { checkOrigin } from './profile.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,10 @@ import { repo, check } from './github.mjs';
 import { localChecks, checkDocker } from './local-checks.mjs';
 
 export function allowedFile(path) {
+  if (settings.selfDevelopment)
+    return /^(?:[a-z][a-z0-9-]*(?:\.test)?\.mjs|public\/(?:app\.js|style\.css|index\.html|icon\.svg)|README\.md|PLAN\.md)$/.test(
+      path,
+    );
   if (['docs/README.md', 'docs/solutions/README.md'].includes(path)) return true;
   if (/^docs\/(?:features|solutions)\/[a-z0-9]+(?:-[a-z0-9]+)*\.md$/.test(path))
     return !/\/(?:agents|skill)\.md$/i.test(path);
@@ -30,26 +34,39 @@ export class Workspace {
     this.signal = signal;
   }
   git(cwd, ...args) {
-    return run('git', args, { cwd, signal: this.signal, timeout: 90000 });
+    return run('git', args, {
+      cwd,
+      signal: this.signal,
+      timeout: 90000,
+      ...(settings.localIssues && { env: { GIT_ALLOW_PROTOCOL: 'file', GIT_NO_LAZY_FETCH: '1' } }),
+    });
+  }
+  baseRevision() {
+    return this.git(this.root, 'rev-parse', settings.localIssues ? 'refs/heads/main' : 'origin/main');
+  }
+  worktree(id) {
+    return join(settings.localIssues ? stateDir : join(homedir(), '.codex'), 'worktrees', id, repoName);
   }
   async preflight() {
     await checkDocker(this.signal);
     const git = (...args) => this.git(this.root, ...args);
     await checkOrigin(this.root, repo);
-    check(
-      (await git('ls-remote', 'origin', 'refs/heads/main')).endsWith('refs/heads/main'),
-      'Cannot read remote main',
-    );
+    if (settings.localIssues) await this.baseRevision();
+    else
+      check(
+        (await git('ls-remote', 'origin', 'refs/heads/main')).endsWith('refs/heads/main'),
+        'Cannot read remote main',
+      );
     check(await git('var', 'GIT_AUTHOR_IDENT'), 'Missing Git identity');
   }
   async create(item) {
     if (!fixture) await checkOrigin(this.root, repo);
     const id = 'automated-' + item.number + '-' + randomUUID().slice(0, 8);
     const git = (...args) => this.git(this.root, ...args);
-    await git('fetch', 'origin', 'main');
-    item.base = await git('rev-parse', 'origin/main');
+    if (!settings.localIssues) await git('fetch', 'origin', 'main');
+    item.base = await this.baseRevision();
     item.branch = 'codex/' + id;
-    item.path = join(homedir(), '.codex', 'worktrees', id, repoName);
+    item.path = this.worktree(id);
     await git('worktree', 'add', '--no-track', '-b', item.branch, item.path, item.base);
   }
   async assertCheckout(item) {
@@ -63,6 +80,7 @@ export class Workspace {
   async currentMain(item) {
     await this.assertCheckout(item);
     if (!fixture) await checkOrigin(item.path, repo);
+    if (settings.localIssues) return this.baseRevision();
     if (settings.delivery === 'local')
       return (await this.git(item.path, 'ls-remote', 'origin', 'refs/heads/main')).split('\t')[0];
     const branch = 'refs/heads/' + item.branch;
@@ -100,7 +118,7 @@ export class Workspace {
     const id = item.branch?.slice('codex/'.length);
     check(
       new RegExp('^codex/automated-' + item.number + '-[a-f0-9]{8}$').test(item.branch) &&
-        item.path === join(homedir(), '.codex', 'worktrees', id, repoName),
+        item.path === this.worktree(id),
       'Unexpected recovery worktree',
     );
     const git = (...args) => this.git(item.path, ...args);
@@ -117,7 +135,7 @@ export class Workspace {
       'Local branch changed during interruption',
     );
     const ref = 'refs/heads/' + item.branch;
-    const remote = (await git('ls-remote', 'origin', ref)).split('\t')[0];
+    const remote = settings.localIssues ? '' : (await git('ls-remote', 'origin', ref)).split('\t')[0];
     check(
       settings.delivery === 'local' ? !remote : remote === (item.head ?? '') || remote === cp.push?.head,
       'Remote branch changed during interruption',
@@ -137,8 +155,12 @@ export class Workspace {
       await this.git(item.path, 'merge', '--ff-only', pending.head);
     }
     const ref = 'refs/heads/' + item.branch;
-    const remote = (await this.git(item.path, 'ls-remote', 'origin', ref)).split('\t')[0];
-    if (remote !== pending.head) {
+    const remote = settings.localIssues
+      ? ''
+      : (await this.git(item.path, 'ls-remote', 'origin', ref)).split('\t')[0];
+    const localOnly = settings.delivery === 'local';
+    if (localOnly) check(!remote, 'Unexpected remote branch for local work');
+    if (!localOnly && remote !== pending.head) {
       check(remote === (item.head ?? ''), 'Remote branch changed');
       await this.push(item, pending.head);
     } else {
@@ -193,8 +215,8 @@ export class Workspace {
     const git = (...args) => this.git(item.path, ...args);
     await this.assertCheckout(item);
     check(!(await git('status', '--porcelain')), 'Uncommitted changes in the PR worktree');
-    await git('fetch', '--no-tags', 'origin', 'refs/heads/main');
-    const base = await git('rev-parse', 'FETCH_HEAD');
+    if (!settings.localIssues) await git('fetch', '--no-tags', 'origin', 'refs/heads/main');
+    const base = settings.localIssues ? await this.baseRevision() : await git('rev-parse', 'FETCH_HEAD');
     check(
       base !== item.base && (await git('merge-base', item.base, base)) === item.base,
       'Main history was rewritten. Inspect before updating',

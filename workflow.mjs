@@ -37,6 +37,7 @@ async function context(gh, issue, cutoff) {
 }
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const claimDigest = (issue) => digest(record(issue));
 
 export async function scopeSnapshot(gh, issue, item, cutoff) {
   const data = await context(gh, issue, cutoff);
@@ -61,7 +62,7 @@ export async function processIssue(item, issue, ctx) {
   const cp = (item.checkpoint ??= { step: 'claim' });
   item.handoffs ??= [];
   item.priority = priority(issue)[0];
-  item.url = web + '/issues/' + n;
+  item.url = gh.localIssues ? 'local issue #' + n : web + '/issues/' + n;
   const next = (step) => {
     cp.step = step;
     save();
@@ -166,7 +167,19 @@ export async function processIssue(item, issue, ctx) {
       existing.map((p) => p.html_url).join(' ') +
       '. Resume manually to preserve review history',
   );
-  if (!cp.authorized) {
+  const claiming = cp.step === 'claim' && (!item.label || item.label === 'ready');
+  if (claiming) {
+    const fresh = await gh.issue(n);
+    check(
+      fresh.number === n &&
+        fresh.state === 'open' &&
+        !fresh.pull_request &&
+        same(record(fresh), data.issue) &&
+        (!item.claim || item.claim === claimDigest(fresh)),
+      'Issue changed before claim',
+    );
+  }
+  if (claiming || !cp.authorized) {
     await gh.queuedByOwner(n);
     cp.authorized = true;
     save();
@@ -514,8 +527,12 @@ export async function processIssue(item, issue, ctx) {
         if (gh.local) {
           await scope();
           await related();
-          await state('reviewed');
-          item.status = 'reviewed';
+          const status = settings.selfDevelopment ? 'human-review' : 'reviewed';
+          await state(status);
+          item.status = status;
+          if (settings.selfDevelopment)
+            item.reason =
+              'Human approval required before installation. The running coordinator is unchanged.';
           delete item.checkpoint;
           save();
           return;

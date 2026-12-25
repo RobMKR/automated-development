@@ -107,7 +107,10 @@ fixture.listen(port, '127.0.0.1');
 await once(fixture, 'listening');
 let browser;
 try {
-  const exe = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const exe =
+    process.platform === 'linux'
+      ? '/usr/bin/chromium'
+      : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   browser = await chromium.launch({ headless: true, executablePath: existsSync(exe) ? exe : undefined });
   const page = await browser.newPage({ hasTouch: true, viewport: { width: 1360, height: 880 } });
   const errors = [];

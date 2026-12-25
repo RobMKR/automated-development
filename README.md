@@ -26,6 +26,30 @@ npm start -- --profile mobile
 
 Replace the example owner, repositories, paths and scripts with real ones. You can set `AUTOMATION_PROFILE=mobile` instead of passing `--profile mobile`. The default profile name is `default`. Setup checks both fetch and push URLs and records the canonical repository name, GitHub node ID, visibility, account, and checkout in `.profiles/NAME.json`. Setup never overwrites an existing profile, creates labels, or starts a worker. The profile directory is ignored by Git. Restart after changing profile settings. An open browser tab cannot issue commands to a different profile on the same port.
 
+## Supervised self-development
+
+Run `npm run bootstrap:self` from the coordinator checkout to prepare a **pending** profile offline. The default name is `self` and the port is `47834`. Override either with `-- --profile NAME --port PORT`. The command reads the local GitHub origin URL and clones committed local main into `.profiles/NAME/checkout` with its own Git database. It leaves working edits, ignored files and credentials behind. It checks the lockfile and scripts, then records `.profiles/NAME/pending.json`. Repeating preparation checks the existing clone without resetting it. A pending profile cannot run.
+
+**Local file mode** requires no GitHub connection. Activate with `npm run bootstrap:self -- --local`. Add a private `.profiles/self/issues/1.json` with string fields `title` and `body`. The number comes from the filename. Keep it unique across runs. Files cannot queue themselves. Use the following sequence only with authorization to run agents. The test image build may download public dependencies and Codex uses the signed-in account.
+
+```sh
+npm run verify -- --profile self --run-checks
+npm run runner -- --profile self --doctor
+npm run runner -- --profile self --queue 1
+npm run runner -- --profile self --plan
+npm run runner -- --profile self --issues 1 --minutes 90 --reserve 30
+```
+
+The coordinator uses the independent clone's committed local main as its baseline. It detects advances there and never fetches, pushes or contacts GitHub in file mode. Worktrees and reports live under `.profiles/self/state`. The original coordinator's working edits are excluded. To test a new bootstrap revision first review and commit the intended files in the independent clone. Avoid concurrent manual changes. Keep secrets outside issue files and tracked files. Agent processes receive an environment allowlist, which is not a full OS account boundary.
+
+Alternatively, for a pending profile only and with authorization for GitHub reads, use `npm run bootstrap:self -- --bind` with the same name and port. This selects GitHub issues and remote main. Setup verifies the account, visibility and repository identity before creating the active profile. No labels, issues, dashboard or workers are created by setup.
+
+Before a supervised pilot, follow [milestone 1](PLAN.md). The self profile requires `npm run test` (including disposable Git integration tests) followed by `npm run test:ui` using container Chromium. The test phase has no external network. A failed or incomplete check blocks handoff.
+
+Start the bound dashboard manually with `npm start -- --profile self`. Recovery always requires explicit Resume for this profile. Candidates may change root JavaScript modules and tests using the repository's lowercase `.mjs` naming convention, the four dashboard assets, README and PLAN. Profiles, prompts, dependencies, CI and hidden files remain excluded. The coordinator uses its installed rules and never loads a candidate as an update.
+
+Passing checks and Astra review leave **Human review required** on a local branch. Inspect the exact diff, check evidence and any changes to authorization, verification and isolation before deciding whether to accept it. There is no automatic installation, merge, push, Slack or Project sync. Leave the coordinator unchanged to decline a candidate. Retain the worktree for inspection and never replace files beneath active workers.
+
 ## Delivery modes
 
 | Setup options | What happens when you start work |
@@ -53,7 +77,7 @@ Direct delivery uses local checks and GitHub mergeability. It does not wait for 
 
 Queue items by hand or sort by priority and creation date. Use **Apply to queue** to persist picker ordering. Dragging respects dependencies. Each pick reads GitHub again. One workflow runs per target state directory. Avoid overlapping runs on the same checkout. All processes using the same Codex account share its usage allowance.
 
-Pause at a stage boundary, stop after an issue, or stop immediately and preserve a checkpoint. Resume verifies saved work before continuing. Allow up to three Sol test fixes before Astra review. Review changes require another passing run and fresh approval. Time, battery and remaining usage limits apply throughout. AC power bypasses the battery floor. Usage readings may lag, so leave a buffer.
+Pause at a stage boundary, stop after an issue, or stop immediately and preserve a checkpoint. A fresh run cannot take over an unfinished batch. Resume verifies saved work and restores the original settings. Use `--resume` without new run options. Resuming an expired batch renews its time allowance. Allow up to three Sol test fixes before each Astra review. Review changes require another passing run and fresh approval. Time, battery and remaining usage limits apply throughout. AC power bypasses the battery floor. Usage readings may lag, so leave a buffer.
 
 ```sh
 npm run runner -- --profile api --plan
@@ -67,6 +91,8 @@ npm run runner -- --profile api --report
 A direct-mode draft blocked by conflicts can be requeued with `--queue-rebase NUMBER@FULL_SHA` after pushing one resolved commit based on current main in the original worktree. The saved claim, discussion, branch and exact revision must match. A review label alone cannot authorize pickup.
 
 Reports and locks live in a private per-target directory under `~/.automated-development`. The CLI prints its path. Protect reports like source code. Bind the dashboard to loopback only. Never expose its port to a network.
+
+**Without Slack**, use **Activity** and **Needs input** for the latest batch. Run `npm run runner -- --profile NAME --report` for a local summary and the path to `latest.json`. Completed batches also have dated JSON archives in the same directory. Their `events` and `items[].handoffs` preserve recorded stage changes and local messages. These files can contain private source information. The dashboard does not yet offer a cross-run inbox or native alerts.
 
 ## Optional integrations for direct delivery
 

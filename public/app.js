@@ -58,6 +58,8 @@ const stages = {
   merge: [4, 'Verifying and merging', 'git'],
 };
 const repo = 'https://github.com/' + document.body.dataset.repo + '/';
+const localIssues = document.body.dataset.localIssues === 'true';
+if (localIssues) document.querySelector('a.repo').removeAttribute('href');
 const storageKey = (key) => document.body.dataset.repo + ':' + document.body.dataset.mode + ':' + key;
 let data = {},
   tab = 'queue',
@@ -80,7 +82,7 @@ function el(tag, text, cls) {
 }
 function link(label, url) {
   const a = el('a', label);
-  if (url.startsWith(repo)) {
+  if (!localIssues && url.startsWith(repo)) {
     a.href = url;
     a.target = '_blank';
     a.rel = 'noreferrer';
@@ -399,8 +401,11 @@ function tick() {
   $('maxtime').textContent = (live ? 'Limit ' : r ? 'Last run · limit ' : 'Limit ') + duration(cap);
   $('attempts').textContent = attempted + ' / ' + max;
   $('maxattempts').textContent = r
-    ? r.items.filter((i) => i.status === (document.body.dataset.mode === 'local' ? 'reviewed' : 'merged'))
-        .length +
+    ? r.items.filter((i) =>
+        document.body.dataset.mode === 'local'
+          ? ['reviewed', 'human-review'].includes(i.status)
+          : i.status === 'merged',
+      ).length +
       (document.body.dataset.mode === 'local' ? ' reviewed · ' : ' merged · ') +
       r.items.filter((i) => i.status === 'blocked').length +
       ' blocked'
@@ -542,7 +547,11 @@ function render() {
         ? verifying
           ? 'Checking the original draft, handoffs and worktree.'
           : 'Checking the queue and run limits.'
-        : r?.stop || 'Add a GitHub issue to start the workflow.';
+        : r?.stop ||
+          (localIssues
+            ? 'Add a local issue to start the workflow.'
+            : 'Add a GitHub issue to start the workflow.');
+    const local = document.body.dataset.mode === 'local';
     for (const [i, li] of [...$('stages').children].entries()) {
       li.className = step === i ? 'current' : step > i ? 'done' : '';
       if (i === 2 && step > i && checks?.result?.endsWith('failed')) {
@@ -558,7 +567,7 @@ function render() {
             : 'Local'
           : i === 1 && current?.stage === 'update'
             ? 'Git'
-            : ['Astra', 'Sol', '', 'Astra', 'GitHub'][i];
+            : ['Astra', 'Sol', '', 'Astra', local ? 'Local' : 'GitHub'][i];
       li.querySelector('b').textContent =
         li.className === 'failed'
           ? 'Failed'
@@ -566,7 +575,7 @@ function render() {
             ? 'Fix'
             : i === 1 && ['update', 'recheck'].includes(current?.stage)
               ? 'Update'
-              : ['Scope', 'Build', 'Checks', 'Review', 'Merge'][i];
+              : ['Scope', 'Build', 'Checks', 'Review', local ? 'Handoff' : 'Merge'][i];
     }
   }
   $('progress').textContent =
@@ -633,6 +642,7 @@ const labels = {
   review: 'Review',
   draft: 'Draft',
   reviewed: 'Reviewed locally',
+  'human-review': 'Human review required',
   paused: 'Paused',
   stopped: 'Stopped',
   blocked: 'Blocked',

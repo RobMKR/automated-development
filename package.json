@@ -7,6 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "bootstrap:self": "node cli.mjs bootstrap-self",
     "setup": "node cli.mjs setup",
     "start": "node cli.mjs dashboard",
     "runner": "node cli.mjs runner",

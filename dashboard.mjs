@@ -326,7 +326,7 @@ export function localDashboard() {
   return {
     invalidateQueue: inventory.invalidate,
     recover() {
-      if (!active() && status().auto) launch(['--recover']);
+      if (!settings.selfDevelopment && !active() && status().auto) launch(['--recover']);
     },
     async status() {
       const [issues, usage, power, labels] = await Promise.all([queue(), account(), mac(), repoLabels()]);
@@ -478,16 +478,21 @@ export function serverFor(adapter, listenPort = port) {
             owner,
             name,
             mode: settings.delivery,
+            localIssues: String(!!settings.localIssues),
             merge: String(!local && settings.merge),
             slack: !local && settings.slack ? '#' + settings.slack.name : 'Disabled',
-            policy: local
-              ? 'Local only. Work stays on a local branch for review.'
-              : settings.merge
-                ? 'Requires Astra approval and passing checks.'
-                : 'Draft PRs only. Merging disabled by profile.',
-            queue: local
-              ? 'The queue is private to this checkout. GitHub is read-only.'
-              : 'Queue adds automation:ready on GitHub.',
+            policy: settings.selfDevelopment
+              ? 'Local self-development. Every revision requires human review before installation.'
+              : local
+                ? 'Local only. Work stays on a local branch for review.'
+                : settings.merge
+                  ? 'Requires Astra approval and passing checks.'
+                  : 'Draft PRs only. Merging disabled by profile.',
+            queue: settings.localIssues
+              ? 'This profile reads local issue files only.'
+              : local
+                ? 'The queue is private to this checkout. GitHub is read-only.'
+                : 'Queue adds automation:ready on GitHub.',
           };
           return send(
             200,

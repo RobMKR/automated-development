@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Automated Development · {{repo}}</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body
+    data-binding="{{binding}}"
+    data-repo="{{repo}}"
+    data-mode="{{mode}}"
+    data-merge="{{merge}}"
+    data-slack="{{slack}}"
+  >
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+            <path d="m4 7 9 9-9 9m12-1h12" /></svg
+          >DEV
+        </div>
+        <a href="https://github.com/{{repo}}" target="_blank" rel="noreferrer" class="repo"
+          >{{owner}} <span>/</span> <b>{{name}}</b> <i data-icon="external"></i
+        ></a>
+        <span class="local" id="connection">Connecting</span>
+        <button id="refresh" title="Refresh GitHub queue" aria-label="Refresh GitHub queue">
+          <i data-icon="refresh"></i>
+        </button>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="title">
+        <h1>Automated Development</h1>
+        <div class="actions">
+          <button type="button" id="configure"><i data-icon="sliders"></i>Settings</button>
+          <button class="primary" id="start" form="settings" disabled>
+            <i data-icon="play"></i> Start run
+          </button>
+          <button type="button" id="resume" hidden><i data-icon="play"></i> Resume</button>
+          <button type="button" id="pause" hidden title="Finish this stage and save a checkpoint">
+            <i data-icon="pause"></i> Pause
+          </button>
+          <button type="button" id="after" hidden title="Finish this issue without picking another">
+            <i data-icon="finish"></i> Stop after issue
+          </button>
+          <button type="button" id="continue" hidden>Keep running</button>
+          <button
+            type="button"
+            class="danger"
+            id="stop"
+            hidden
+            title="Interrupt work now and preserve the checkout"
+          >
+            <i data-icon="stop"></i> Stop now
+          </button>
+        </div>
+      </div>
+      <div id="runNotice" role="status" hidden></div>
+      <div id="message" role="alert" hidden></div>
+      <div id="offline" role="status" hidden>
+        Local dashboard offline. Showing the last snapshot. Reconnecting…
+      </div>
+      <div class="layout">
+        <section class="pipeline" aria-label="Issue workflow" data-agent="idle">
+          <div class="between metadata">
+            <span id="state">Idle</span>
+            <div id="refs"></div>
+            <span id="round"></span>
+          </div>
+          <div class="scene">
+            <div class="summary" aria-live="polite" aria-atomic="true">
+              <h2 id="task">Connecting…</h2>
+              <p id="detail">Reading the local runner.</p>
+            </div>
+            <svg class="bot" viewBox="0 0 164 101" shape-rendering="crispEdges" aria-hidden="true">
+              <g class="sparks" fill="currentColor">
+                <path d="M25 26h3v4h4v3h-4v4h-3v-4h-4v-3h4zM136 13h2v3h3v2h-3v3h-2v-3h-3v-2h3z" />
+                <path opacity=".65" d="M13 53h3v3h-3zM129 37h3v3h-3zM35 13h3v3h-3zM145 56h3v3h-3z" />
+              </g>
+              <path fill="currentColor" opacity=".12" d="M20 91h126v3H20zm14 5h96v2H34z" />
+              <g class="head" fill="currentColor">
+                <path
+                  d="M79 6h8v7h-8zM81 13h4v9h-4zM51 20h62v4h5v5h5v28h-5v5h-5v4H51v-4h-5v-5h-5V29h5v-5h5zM33 35h5v17h-5zm93 0h5v17h-5z"
+                />
+                <path fill="#fff" opacity=".45" d="M52 20h55v3H52zM46 25h6v3h-6z" />
+                <path fill="#080e16" d="M57 30h50v4h5v19h-5v4H57v-4h-5V34h5z" />
+                <g class="eyes"><path d="M65 38h6v12h-6zm28 0h6v12h-6z" /></g>
+                <path class="asleep" d="M62 45h12v3H62zm28 0h12v3H90z" />
+                <path opacity=".38" d="M56 50h6v2h-6zm46 0h6v2h-6z" />
+              </g>
+              <g fill="currentColor">
+                <path class="hand" d="M36 71h5v-4h14v16H36z" />
+                <path class="hand right" d="M109 67h14v4h5v12h-19z" />
+                <path d="M41 85h82v5H41zM51 59h62v27H51z" />
+              </g>
+              <path fill="#16212a" d="M54 62h56v23H54z" />
+              <path
+                stroke="currentColor"
+                stroke-width="2.5"
+                fill="none"
+                d="m76 69-5 5 5 5m12-10 5 5-5 5m-4-12-4 14"
+              />
+              <path fill="currentColor" opacity=".7" d="M32 90h100v1H32z" />
+            </svg>
+          </div>
+          <ol id="stages" aria-label="Workflow stages">
+            <li><i data-icon="search"></i><b>Scope</b><small>Astra</small><time>--:--</time></li>
+            <li><i data-icon="code"></i><b>Build</b><small>Sol</small><time>--:--</time></li>
+            <li><i data-icon="test"></i><b>Checks</b><small>Local</small><time>--:--</time></li>
+            <li><i data-icon="review"></i><b>Review</b><small>Astra</small><time>--:--</time></li>
+            <li><i data-icon="merge"></i><b>{{final}}</b><small>{{destination}}</small><time>--:--</time></li>
+          </ol>
+          <div class="terminal">
+            <span class="prompt" aria-hidden="true">❯</span><span id="progress">Waiting for runner</span
+            ><time id="last"></time>
+          </div>
+        </section>
+        <section class="stats" aria-labelledby="metrics">
+          <h2 id="metrics"><i data-icon="meter"></i>Run metrics</h2>
+          <div class="metric">
+            <div><i data-icon="clock"></i>Elapsed time<strong id="time">00:00:00</strong></div>
+            <div class="track">
+              <progress id="timebar" max="100" value="0" aria-label="Run time used"></progress>
+            </div>
+            <small id="maxtime"></small>
+          </div>
+          <div class="metric">
+            <div><i data-icon="stack"></i>Issues attempted<strong id="attempts">0</strong></div>
+            <div class="track">
+              <progress id="attemptbar" max="100" value="0" aria-label="Issue limit used"></progress>
+            </div>
+            <small id="maxattempts"></small>
+          </div>
+          <div class="metric">
+            <div><i data-icon="bolt"></i>Weekly allowance<strong id="usage">—</strong></div>
+            <div class="track">
+              <progress id="usagebar" max="100" value="0" aria-label="Weekly allowance remaining"></progress>
+            </div>
+            <small id="usageInfo"></small>
+          </div>
+          <div class="metric">
+            <div><i data-icon="battery"></i>Mac battery<strong id="battery">—</strong></div>
+            <div class="track">
+              <progress id="batterybar" max="100" value="0" aria-label="Battery remaining"></progress>
+            </div>
+            <small id="batteryInfo"></small>
+          </div>
+        </section>
+        <section class="activity">
+          <div id="liveWork" hidden>
+            <div class="between">
+              <h2 id="workTitle">Recent actions</h2>
+              <span id="workHealth" role="status"></span>
+            </div>
+            <p id="workTiming"></p>
+            <ol id="workFeed" aria-label="Recent actions, newest first"></ol>
+          </div>
+          <nav aria-label="Run views">
+            <button id="queue" aria-pressed="true">Queue <span id="count">0</span></button>
+            <button id="log" aria-pressed="false"><i data-icon="terminal"></i>Activity</button>
+            <button id="attention" aria-pressed="false">
+              Needs input <span id="attentionCount">0</span>
+            </button>
+            <button id="add"><i data-icon="plus"></i> Add issue</button>
+          </nav>
+          <div id="saving" role="status" hidden></div>
+          <div id="queueOrder" hidden>
+            <span id="orderLabel"></span>
+            <button id="autoOrder" type="button" hidden>Restore auto sort</button>
+          </div>
+          <span id="orderNotice" role="status" class="visually-hidden"></span>
+          <div id="items"></div>
+        </section>
+        <aside>
+          <form id="settings">
+            <div class="between">
+              <h2 id="settingsTitle" tabindex="-1"><i data-icon="sliders"></i> Run settings</h2>
+              <button type="reset" class="plain" id="reset">Reset</button>
+            </div>
+            <fieldset>
+              <label
+                >Time limit
+                <span class="field"
+                  ><input id="minutes" type="number" required min="1" max="1440" value="480" />min</span
+                ></label
+              >
+              <label
+                >Max issues
+                <span class="field"
+                  ><input id="issues" type="number" required min="1" max="100" value="10" /></span
+              ></label>
+              <label
+                >Rounds per issue
+                <span class="field"
+                  ><input id="rounds" type="number" required min="1" max="10" value="3" /></span
+              ></label>
+              <hr />
+              <label
+                >Weekly reserve
+                <span class="field"
+                  ><input id="reserve" type="number" required min="1" max="95" value="60" />%</span
+                ></label
+              >
+              <label
+                >Battery stop level
+                <span class="field"
+                  ><input id="batteryLimit" type="number" required min="1" max="99" value="25" />%</span
+                ></label
+              >
+              <p id="buffer"></p>
+              <hr />
+              <label>Merge approved PRs<input id="autoMerge" type="checkbox" role="switch" /></label>
+              <p>{{policy}}</p>
+              <label>Report to Slack<input id="slack" type="checkbox" role="switch" /></label>
+              <p>{{slack}}</p>
+              <details id="slackSetup" hidden>
+                <summary>Connect a bot</summary>
+                <p>
+                  Invite the bot to this channel. It needs <code>channels:read</code>,
+                  <code>channels:history</code>, <code>reactions:write</code> and <code>chat:write</code>.
+                  Open the private <code>.env</code> in the profile’s state directory, paste the bot token
+                  after <code>SLACK_BOT_TOKEN=</code> and save. No restart needed. Never paste the token here.
+                  Only this unshared channel is allowed.
+                </p>
+              </details>
+            </fieldset>
+            <button type="button" id="backTop">Back to run controls ↑</button>
+            <p id="hint" aria-live="polite">Checking the queue…</p>
+          </form>
+        </aside>
+      </div>
+      <footer><span id="models">Astra · Sol</span><span>Local only · 127.0.0.1</span></footer>
+    </main>
+    <dialog id="picker" aria-labelledby="pickerTitle">
+      <div class="between">
+        <h2 id="pickerTitle">Add an issue</h2>
+        <button id="close" aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <p>{{queue}} Queue after waits for the linked issue to be completed.</p>
+      <input
+        id="search"
+        type="search"
+        placeholder="Search by title or issue number"
+        aria-label="Find an issue"
+      />
+      <div class="picker-filters">
+        <div id="priorities" role="group" aria-label="Filter by urgency"></div>
+        <select id="labelFilter" aria-label="GitHub label">
+          <option value="">All labels</option>
+        </select>
+        <select id="eligible" aria-label="Eligibility">
+          <option value="">All tasks</option>
+          <option value="ready">Ready now</option>
+          <option value="blocked">Not ready yet</option>
+        </select>
+      </div>
+      <div class="picker-order">
+        <label>Sort by<select id="primarySort"></select></label>
+        <button id="swapOrder" aria-label="Swap sort fields" title="Swap sort fields">⇄</button>
+        <label>Then by<select id="secondarySort"></select></label>
+      </div>
+      <div class="picker-info">
+        <span id="matches" role="status"></span>
+        <button class="plain" id="resetFilters">Reset</button>
+        <button
+          id="applyOrder"
+          title="Use this order for all eligible queued tasks. Filters only affect this list."
+        >
+          Apply to queue
+        </button>
+      </div>
+      <div id="choices" aria-label="Matching issues"></div>
+    </dialog>
+  </body>
+</html>

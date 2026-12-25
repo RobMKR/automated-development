@@ -1,0 +1,398 @@
+import { client } from './local-queue.mjs';
+import { settings, fingerprint } from './settings.mjs';
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { options, help } from './options.mjs';
+import { usageClient, readPower, selectModels, monitor } from './budget-monitor.mjs';
+import { Github, check, web } from './github.mjs';
+import { Workspace } from './workspace.mjs';
+import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
+import { processIssue } from './workflow.mjs';
+import { recordActivity, worker } from './worker.mjs';
+import { names, prefix, eligibility, select } from './issue-selector.mjs';
+import { controlStatus, gate, protocol, resumeReport, unfinished } from './run-controls.mjs';
+import {
+  acquire,
+  commands,
+  lastRun,
+  requestControl,
+  persist,
+  latest,
+  summary,
+  slack,
+  slackChannel,
+} from './reporter.mjs';
+import { slackThreads } from './slack-threads.mjs';
+import { postUpdate } from './slack-answers.mjs';
+import { followProject } from './project-sync.mjs';
+
+const root = settings.checkout;
+const info = (msg) => console.log(new Date().toISOString(), msg);
+const reason = (err) =>
+  String(err.message)
+    .replace(/https?:\/\/\S+@/g, '[redacted]@')
+    .slice(0, 600);
+async function queue(gh, n) {
+  const issues = await gh.issues();
+  const target = await gh.issue(n);
+  const states = names(target).filter((l) => l.startsWith(prefix));
+  check(
+    states.length === 0 || (states.length === 1 && states[0] === prefix + 'needs-input'),
+    'Inspect existing status and any branch or PR before requeueing',
+  );
+  const issue = {
+    ...target,
+    labels: [...target.labels.filter((l) => !l.name.startsWith(prefix)), { name: prefix + 'ready' }],
+  };
+  const why = eligibility(issue, new Map(issues.map((i) => [i.number, i])));
+  check(!why, why);
+  await gh.setState(n, 'ready', states.length ? 'needs-input' : null);
+  info('Queued ' + web + '/issues/' + n);
+}
+
+export async function work(
+  config,
+  gh,
+  workspace,
+  control,
+  usage,
+  report,
+  save,
+  { processTask = processIssue, read = commands.read } = {},
+) {
+  const models = selectModels(await usage.models());
+  report.models = models;
+  const budget = monitor(usage, config, control, report, save);
+  const attempted = new Set(report.items.map((i) => i.number));
+  const boundary = gate(report, control, read);
+  let pending = unfinished(report);
+  try {
+    const refresh = budget.refresh;
+    const invoke = async (stage, data, cwd) => {
+      const current = report.items.at(-1);
+      try {
+        return await worker(stage, data, {
+          onSpawn(pid) {
+            current.workerPid = pid;
+            save();
+          },
+          models,
+          signal: control.signal,
+          minutes: config.stageMinutes,
+          cwd,
+          refresh,
+          update: (label, files) => {
+            const item = report.items.at(-1);
+            item.activity = label;
+            item.lastActivity = new Date().toISOString();
+            save(files);
+          },
+        });
+      } finally {
+        delete current.workerPid;
+        save();
+      }
+    };
+    if (config.resumeIssue)
+      check(
+        config.maxIssues === 1 && report.items.length === 1 && report.items[0].number === config.resumeIssue,
+        'Missing selected review',
+      );
+    while (pending || attempted.size < config.maxIssues) {
+      if (!pending && boundary(true)) return 'Stopped after issue';
+      await refresh(Boolean(config.resumeIssue && pending?.status === 'stopped'));
+      let issue, item;
+      let recovering = !!pending;
+      if (pending) {
+        item = pending;
+        issue = await gh.issue(item.number);
+        item.status = 'running';
+        delete item.reason;
+        item.activity = null;
+        pending = undefined;
+      } else {
+        const { ready, skipped } = select(withRebases(await gh.issues()), attempted, config.order);
+        report.skipped = skipped;
+        if (!ready.length) return 'Queue exhausted';
+        await refresh(true);
+        if (boundary(true)) return 'Stopped after issue';
+        issue = ready[0];
+        attempted.add(issue.number);
+        if (issue.rebasePin) {
+          item = await prepareRebase(gh, workspace, issue.number, issue.rebasePin.head, issue.rebasePin);
+          issue = await gh.issue(item.number);
+          if (boundary(true)) return 'Stopped after issue';
+          recovering = true;
+        } else item = { number: issue.number, title: issue.title, status: 'running', stage: 'claim' };
+        report.items.push(item);
+      }
+      save();
+      // The durable checkpoint now owns recovery, even if the process exits before Sol starts.
+      if (item.stage === 'claim' && item.checkpoint?.prior?.rebased) consumePin(item.number, item.head);
+      let verified = !recovering;
+      try {
+        await processTask(item, issue, {
+          config,
+          gh,
+          workspace,
+          worker: invoke,
+          refresh,
+          save,
+          boundary,
+          onVerified() {
+            verified = true;
+          },
+        });
+      } catch (err) {
+        item.reason ??= reason(control.signal.reason ?? err);
+        if (!item.merge)
+          item.status =
+            control.signal.reason?.message === 'Paused at checkpoint'
+              ? 'paused'
+              : control.signal.aborted
+                ? 'stopped'
+                : 'blocked';
+        if (!control.signal.aborted && !item.merge && verified) delete item.checkpoint;
+        save();
+        if (control.signal.aborted) throw control.signal.reason;
+        if (item.merge || !verified) throw err;
+        if (['running', 'review'].includes(item.label)) {
+          if (!item.handoffs.at(-1)?.body.split('\n')[0].includes('[BLOCKED]')) {
+            await gh.handoff(
+              item,
+              'Coordinator',
+              'BLOCKED',
+              (item.conflicts
+                ? 'Main has merge conflicts. The PR branch was left unchanged. See the local report for files to resolve.'
+                : 'Stopped during ' + item.stage + '. Inspect the local run report before resuming.') +
+                (item.pr
+                  ? ' [PR](' + item.prUrl + '), round ' + item.round + ', head ' + item.head + '.'
+                  : ''),
+            );
+          }
+          await gh.setState(item.number, 'blocked', item.label);
+          item.label = 'blocked';
+        }
+      }
+      report.recoveryInProgress = false;
+      save();
+      if (boundary(true)) return 'Stopped after issue';
+    }
+    return 'Issue limit reached';
+  } finally {
+    budget.close();
+  }
+}
+
+async function main(config) {
+  if (config.mode === 'help') return console.log(help);
+  if (config.mode === 'report') return console.log(summary(latest()));
+  if (['stop', 'pause', 'after', 'continue'].includes(config.mode)) return requestControl(config.mode);
+  check(process.platform === 'darwin', 'This local runner requires macOS');
+  check(process.versions.node.split('.')[0] === '24', 'Use Node 24');
+  const control = new AbortController();
+  const { signal } = control;
+  const gh = client(signal);
+  if (gh.local)
+    check(
+      !config.slack && !config.resumeIssue && !config.rebaseIssue,
+      'GitHub delivery required for Slack and PR recovery',
+    );
+  const workspace = new Workspace(root, signal);
+  const live = ['run', 'resume', 'recover', 'resume-issue'].includes(config.mode);
+  let usage, awake, timer, threads, report;
+  const release = live ? acquire(control, () => report?.session) : () => {};
+  try {
+    if (live) {
+      const prior = lastRun();
+      check(
+        !prior || prior.finished || prior.binding === fingerprint,
+        'Restore the saved profile before resuming',
+      );
+      const state = controlStatus(prior, false, commands.read);
+      if (state.mode !== 'idle') {
+        check(!config.resumeIssue, 'Resume the saved run first');
+        report = resumeReport(prior, state, config.mode === 'recover');
+        config = report.config;
+        if (state.after) commands.write(report.session, 'after');
+      } else {
+        check(config.mode === 'run' || config.mode === 'resume-issue', 'No interrupted run');
+        report = {
+          binding: fingerprint,
+          protocol,
+          session: crypto.randomUUID(),
+          started: new Date().toISOString(),
+          deadline: Date.now() + config.maxHours * 3600000,
+          config,
+          items: [],
+          skipped: [],
+        };
+      }
+    }
+  } catch (e) {
+    release();
+    throw e;
+  }
+  const prior = report?.items.at(-1);
+  let last = prior ? '#' + prior.number + ' ' + prior.stage + ' ' + prior.status : '';
+  function save(files = []) {
+    const s = report.items.map((i) => '#' + i.number + ' ' + i.stage + ' ' + i.status).at(-1);
+    if (s && last !== s) {
+      last = s;
+      info(s);
+      const i = report.items.at(-1);
+      const prior = report.events?.at(-1);
+      if (prior?.stage === 'local' && prior.number === i.number && i.ci && i.ci.head === i.head) {
+        prior.result =
+          i.ci.state === 'passed'
+            ? 'Local checks passed'
+            : i.ci.failed === 'check:docs'
+              ? 'Issue documentation failed'
+              : i.ci.failed === 'test:ui'
+                ? 'Playwright failed'
+                : 'Project checks failed';
+      }
+      (report.events ??= []).push({
+        time: new Date().toISOString(),
+        number: i.number,
+        stage: i.stage,
+        status: i.status,
+        round: i.round,
+        reviewRound: i.reviewRound,
+        testFix: i.testFix,
+      });
+      threads?.enqueue(report.events.at(-1), i);
+    }
+    recordActivity(report.events?.at(-1), report.items.at(-1), files);
+    persist(report);
+  }
+  const halt = () => {
+    if (report?.session) commands.write(report.session, 'stop');
+    control.abort(Error('Stop requested'));
+  };
+  process.on('SIGINT', halt);
+  process.on('SIGTERM', halt);
+  try {
+    if (live) {
+      timer = setTimeout(
+        () => control.abort(Error('Maximum runtime reached')),
+        Math.max(1, report.deadline - Date.now()),
+      );
+      info(
+        'Limits: ' +
+          config.maxHours * 60 +
+          ' min, battery ' +
+          config.batteryPercent +
+          '% when unplugged, weekly remaining ' +
+          config.stopAtPercent +
+          '%, new work above ' +
+          config.startAbovePercent +
+          '%, ' +
+          config.maxIssues +
+          ' issues, ' +
+          config.maxRounds +
+          ' rounds, ' +
+          (gh.local ? 'local only' : config.autoMerge ? 'merge' : 'draft only') +
+          ', Slack ' +
+          (config.slack ? 'configured Slack channel' : 'off'),
+      );
+      save();
+    }
+    await gh.preflight();
+    if (config.mode === 'init') {
+      await gh.init();
+      return info('Automation labels verified');
+    }
+    if (config.mode !== 'doctor') await gh.requireLabels();
+    if (config.mode === 'queue') return await queue(gh, config.queue);
+    if (config.mode === 'plan') {
+      const plan = select(withRebases(await gh.issues()), new Set(), config.order);
+      return console.log({
+        ready: plan.ready.map((i) => '#' + i.number + ' ' + i.title),
+        skipped: plan.skipped,
+      });
+    }
+    await workspace.preflight();
+    if (config.mode === 'queue-rebase') {
+      const pin = await queueRebase(gh, workspace, config.rebaseIssue, config.rebaseHead);
+      return info('Queued #' + pin.number + ' on existing PR #' + pin.pr + ' at ' + pin.head);
+    }
+    if (config.resumeIssue && !report.items.length) {
+      info('Verifying stopped review for #' + config.resumeIssue);
+      const item = await prepareReview(gh, workspace, config.resumeIssue, config.resumeHead);
+      signal.throwIfAborted();
+      report.items.push(item);
+      last = '#' + item.number + ' ' + item.stage + ' ' + item.status;
+      save();
+    }
+    usage = await usageClient(signal);
+    usage.power = () => readPower(signal);
+    if (config.slack) {
+      await slack(slackChannel);
+      if (live) report.slack = 'verified';
+      if (live) {
+        threads = slackThreads(postUpdate);
+        const current = unfinished(report);
+        if (current) threads.enqueue({ stage: 'claim', status: 'running', number: current.number }, current);
+      }
+    }
+    if (config.mode === 'doctor') {
+      info('GitHub, labels and remote verified. ' + JSON.stringify(selectModels(await usage.models())));
+      const { battery, onAC } = await usage.power();
+      const source = onAC ? 'AC power' : 'battery limit active';
+      info(`Weekly remaining ${await usage.read()}%, battery ${battery}% (${source})`);
+      if (config.slack) info('Automation Slack channel verified. No message sent.');
+      return;
+    }
+    awake = spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' });
+    awake.on('error', (err) => control.abort(err));
+    followProject('worker');
+    report.stop = await work(config, gh, workspace, control, usage, report, save);
+  } catch (err) {
+    if (!live) throw err;
+    report.stop = reason(signal.reason ?? err);
+    if (signal.reason?.message !== 'Paused at checkpoint') process.exitCode = 1;
+    if (unfinished(report) || signal.reason?.message === 'Paused at checkpoint') {
+      report.suspended = signal.reason?.message === 'Paused at checkpoint' ? 'paused' : 'stopped';
+      report.suspendedAt = Date.now();
+      save();
+    }
+  } finally {
+    clearTimeout(timer);
+    usage?.close();
+    awake?.kill();
+    try {
+      if (live) {
+        if (threads && report.slack === 'verified') {
+          if (!report.items.length) report.slack = 'No tasks attempted, no message sent';
+          else
+            try {
+              const failed = await threads.flush();
+              await slack(slackChannel, report);
+              report.slack = failed
+                ? 'Summary sent. Unconfirmed Slack updates: ' + failed + '. Check Activity for questions.'
+                : 'Sent to configured Slack channel';
+            } catch {
+              report.slack =
+                'Delivery unconfirmed. Check the runner .env and Automation channel before retrying.';
+              process.exitCode = 1;
+            }
+        }
+        if (!report.suspended) report.finished = new Date().toISOString();
+        save();
+        console.log(summary(report));
+      }
+    } finally {
+      release();
+    }
+  }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
+  try {
+    await main(options(process.argv.slice(2)));
+  } catch (err) {
+    console.error(reason(err));
+    process.exitCode = 1;
+  }

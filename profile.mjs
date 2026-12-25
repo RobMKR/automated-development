@@ -1,0 +1,164 @@
+import { join, isAbsolute } from 'node:path';
+import { homedir } from 'node:os';
+import { readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { run, ghBin } from './process.mjs';
+
+export const directory = join(import.meta.dirname, '.profiles');
+const assert = (value, why) => {
+  if (!value) throw Error(why);
+};
+const login = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/;
+export function repository(repo) {
+  const [owner, name, ...rest] = String(repo).split('/');
+  assert(
+    !rest.length &&
+      login.test(owner) &&
+      name &&
+      /^[a-zA-Z0-9_.-]{1,100}$/.test(name) &&
+      !/^\.{1,2}$|\.git$/i.test(name),
+    'Use an exact GitHub OWNER/REPO',
+  );
+  return { owner, name };
+}
+export function location(profile) {
+  assert(/^[a-z0-9][a-z0-9_-]{0,49}$/.test(profile), 'Invalid profile name');
+  return join(directory, profile + '.json');
+}
+export function validate(p) {
+  repository(p.repo);
+  assert(
+    typeof p.private === 'boolean' && (p.private || p.delivery === 'local' || p.publicDelivery === true),
+    'Explicit public delivery required',
+  );
+  assert(login.test(p.account) && /^R_[a-zA-Z0-9_-]+$/.test(p.node), 'Invalid GitHub identity');
+  assert(typeof p.checkout === 'string' && isAbsolute(p.checkout), 'Use an absolute checkout');
+  assert(Number.isInteger(p.port) && p.port > 1023 && p.port < 65536, 'Invalid port');
+  assert(
+    Array.isArray(p.checks) &&
+      p.checks.length > 0 &&
+      p.checks.every((x) => /^[a-z0-9][a-z0-9:_-]*$/i.test(x)) &&
+      new Set(p.checks).size === p.checks.length,
+    'Expected a list of unique npm script names',
+  );
+  assert(
+    p.checks.some((x) => /^(test|check)(:|$)/.test(x)),
+    'Include an npm test or check script',
+  );
+  assert(
+    typeof p.postgres === 'boolean' && typeof p.strict === 'boolean' && typeof p.merge === 'boolean',
+    'Expected boolean flags',
+  );
+  assert(['direct', 'local'].includes(p.delivery), 'Unknown delivery mode');
+  for (const skill of [p.sol, p.astra])
+    if (skill) assert(/^[a-z0-9][a-z0-9-]+$/.test(skill), 'Invalid skill');
+  if (p.slack) {
+    const { team, channel, name, workspace } = p.slack;
+    assert(
+      /^T[A-Z0-9]{8,20}$/.test(team) &&
+        /^C[A-Z0-9]{8,20}$/.test(channel) &&
+        /^[a-z0-9_-]{1,80}$/.test(name) &&
+        /^[a-z0-9-]{1,63}$/.test(workspace),
+      'Invalid Slack destination',
+    );
+  }
+  if (p.project) {
+    const { kind, owner, id, number, autoClose } = p.project;
+    assert(
+      ['user', 'organization'].includes(kind) &&
+        login.test(owner) &&
+        /^PVT_[\w-]+$/.test(id) &&
+        [number, autoClose].every((n) => Number.isSafeInteger(n) && n > 0),
+      'Invalid project binding',
+    );
+  }
+  return p;
+}
+export function realRemote(url, repo) {
+  return [
+    'git@github.com:' + repo + '.git',
+    'https://github.com/' + repo + '.git',
+    'https://github.com/' + repo,
+  ].includes(url);
+}
+export async function checkOrigin(root, repo) {
+  const git = (...args) => run('git', args, { cwd: root });
+  assert((await git('rev-parse', '--show-toplevel')) === root, 'Expected the checkout root');
+  for (const flags of [[], ['--push']])
+    assert(
+      realRemote(await git('remote', 'get-url', ...flags, '--all', 'origin'), repo),
+      'Fetch and push must both match ' + repo,
+    );
+}
+export function planChecks(scripts, explicit) {
+  const checks = explicit
+    ? explicit.split(',')
+    : scripts.check
+      ? ['check']
+      : ['typecheck', 'build', 'migrate', 'test', 'export'].filter((x) => scripts[x]);
+  assert(
+    checks.some((x) => /^(test|check)(:|$)/.test(x)) && checks.every((x) => Object.hasOwn(scripts, x)),
+    'Choose existing test/check scripts with --checks test,build',
+  );
+  return checks;
+}
+export async function setup(args) {
+  const { repo, profile = 'default', checkout } = args;
+  repository(repo);
+  const path = location(profile);
+  assert(checkout, 'Provide --checkout /path/to/checkout');
+  const root = realpathSync(checkout);
+  await checkOrigin(root, repo);
+  const gh = async (path) => JSON.parse(await run(ghBin, ['api', '--hostname', 'github.com', path]));
+  const [user, r] = await Promise.all([gh('user'), gh('repos/' + repo)]);
+  assert(
+    r.full_name === repo &&
+      (!args.direct || r.private || args.public) &&
+      !r.archived &&
+      r.default_branch === 'main' &&
+      r.permissions?.push,
+    'Check repository name, access and main. To opt into public delivery, pass --direct --public.',
+  );
+  const git = (...argv) => run('git', argv, { cwd: root });
+  const manifest = JSON.parse(await git('show', 'origin/main:package.json'));
+  await git('cat-file', '-e', 'origin/main:package-lock.json');
+  const checks = planChecks(manifest.scripts ?? {}, args.checks);
+  assert(!args.public || args.direct, '--public requires --direct');
+  assert(!args['allow-merge'] || args.direct, '--allow-merge requires --direct');
+  const profileData = validate({
+    repo,
+    private: r.private,
+    publicDelivery: !!args.public && !!args.direct && !r.private,
+    account: user.login,
+    node: r.node_id,
+    checkout: root,
+    port: Number(args.port ?? 47832),
+    checks,
+    postgres: args.postgres || checks.includes('migrate'),
+    merge: args['allow-merge'] ?? false,
+    strict: args.strict ?? false,
+    delivery: args.direct ? 'direct' : 'local',
+    sol: args.sol,
+    astra: args.astra,
+  });
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify(profileData, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+  console.log(
+    'Saved',
+    path,
+    'for',
+    repo,
+    'with',
+    checks.join(', '),
+    '(' + profileData.delivery + '). No GitHub changes.',
+  );
+}
+export function statePath(p) {
+  const key = createHash('sha256')
+    .update([p.node, p.repo, p.account, p.checkout, p.delivery].join('\n'))
+    .digest('hex');
+  return join(homedir(), '.automated-development', key);
+}
+export function loadProfile(name) {
+  return validate(JSON.parse(readFileSync(location(name), 'utf8')));
+}

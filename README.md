@@ -1,0 +1,81 @@
+# Automated Development
+
+Run a GitHub issue queue from a Mac. Astra checks the scope, Sol implements in a separate Git worktree, Docker runs the target project's npm scripts, and Astra reviews the result. The dashboard shows the current stage, recent actions, elapsed time, checks, review rounds and remaining weekly usage.
+
+## Quick start
+
+Use macOS, Node 24, npm, Git with a configured author, GitHub CLI signed in to github.com, a local Docker engine and a signed-in Codex installation with Sol and Astra available. The target must be a trusted npm project with a root package-lock.json, a writable GitHub origin and a main branch. Use a separate checkout for this tool.
+
+```sh
+npm ci
+npm run setup -- --profile api --repo acme/product-api --checkout "$HOME/www/product-api" --port 47832 --checks build,migrate,test --postgres
+npm run verify -- --profile api
+npm run runner -- --profile api --doctor
+npm start -- --profile api
+```
+
+Open [the dashboard](http://127.0.0.1:47832). Confirm the repository in the header. Choose **Add issue**, review the limits and press **Start run**. Starting a dashboard can resume a previously interrupted batch within its remaining limits. An intentional pause or stop requires Resume.
+
+For a second repository use another profile and port.
+
+```sh
+npm run setup -- --profile mobile --repo acme/product-mobile --checkout "$HOME/www/product-mobile" --port 47833 --checks test,typecheck,export
+npm run verify -- --profile mobile --run-checks
+npm start -- --profile mobile
+```
+
+Replace the example owner, repositories, paths and scripts with real ones. You can set `AUTOMATION_PROFILE=mobile` instead of passing `--profile mobile`. The default profile name is `default`. Setup checks both fetch and push URLs and records the canonical repository name, GitHub node ID, visibility, account, and checkout in `.profiles/NAME.json`. Setup never overwrites an existing profile, creates labels, or starts a worker. The profile directory is ignored by Git. Restart after changing profile settings. An open browser tab cannot issue commands to a different profile on the same port.
+
+## Delivery modes
+
+| Setup options | What happens when you start work |
+| --- | --- |
+| Default | Reads GitHub issues. Keeps queue state, handoffs, commits, reviews and approvals on this Mac. No remote writes, PRs, Slack, Project sync or merges. |
+| `--direct` | Enables GitHub labels, comments, branch pushes and draft PRs. Only use this with authorization for the repository. Public targets additionally require `--public`. |
+| `--direct --allow-merge` | Enables the dashboard merge switch. CLI runs in this profile default to merging unless you add `--draft-only`. |
+
+In local mode open **Activity** for the branch, revision and reports. A reviewed branch stays in its worktree. Use your project's authorized process to publish it. Local review does not close a GitHub issue or unblock dependent issues. They become eligible after their prerequisites close as completed on GitHub.
+
+For direct delivery, first run `npm run runner -- --profile NAME --init` to install automation labels. Only the configured GitHub login can authorize direct pickup. The coordinator posts structured GitHub comments and checks the original scope, discussion, PR owner, branch, revision, current main and exact local test evidence. Sol and Astra run independently. Their comments are posted by the configured login. This does not implement a separate GitHub App publishing bridge or replace required GitHub reviews. Repositories that require a bridge should use local mode.
+
+Direct delivery uses local checks and GitHub mergeability. It does not wait for optional GitHub Actions. Keep branch protection enabled and leave merging disabled if you require additional gates. An advancing main triggers a fresh verification, checks and review. Conflicts stop the issue and preserve the PR.
+
+## Project configuration
+
+- `--checks` takes ordered, comma-separated npm script names. Include a test or check script. Without it setup selects `check` or commonly used build and test scripts from origin/main. Verify the choices for your repository. `--postgres` enables an ephemeral PostgreSQL 17 instance. It is also selected for a migrate script.
+- `npm run verify -- --profile NAME` checks GitHub, the remote main revision, Docker and script availability. Add `--run-checks` for a test run on a Git archive of origin/main. This does not check out files into the target or start agents. A feature-only documentation checker may require a real issue diff.
+- Tests run on Node 24 in disposable containers. The dependency build runs npm ci with lifecycle scripts disabled. Test containers have no external network or host credentials. The project must work with its locked dependencies under these conditions. The test environment supplies a loopback database URL when enabled and a local API URL for Expo exports. No deployment steps are included.
+- The bundled [Sol instructions](roles/Sol.md) and [Astra instructions](roles/Astra.md) apply to every target. Optionally set `--sol SKILL_NAME` and `--astra SKILL_NAME` to read instructions from `.agents/skills/SKILL_NAME/SKILL.md` at the verified base revision. The skill name must match its front matter.
+- The default picker accepts individual open issues. Optional P1, P2, P3 labels can have descriptions such as `P1: High`. Declare prerequisites on a line such as `Depends on #12, #13`. Add `--strict` to require a leading `Epic #N` and one priority. In strict mode the optional check:docs script receives the issue number and a docs/features diff on stdin. Decisions, deferred work and approval gates remain blocked.
+- Inspect [the file policy](workspace.mjs) before adopting a different layout. The runner limits changes to application and test code, migrations and selected documentation. It refuses dependency manifests, hidden files, CI and agent configuration, unexpected file modes, oversized patches and potential secrets. Review these cases manually.
+
+## Operating a batch
+
+Queue items by hand or sort by priority and creation date. Use **Apply to queue** to persist picker ordering. Dragging respects dependencies. Each pick reads GitHub again. One workflow runs per target state directory. Avoid overlapping runs on the same checkout. All processes using the same Codex account share its usage allowance.
+
+Pause at a stage boundary, stop after an issue, or stop immediately and preserve a checkpoint. Resume verifies saved work before continuing. Allow up to three Sol test fixes before Astra review. Review changes require another passing run and fresh approval. Time, battery and remaining usage limits apply throughout. AC power bypasses the battery floor. Usage readings may lag, so leave a buffer.
+
+```sh
+npm run runner -- --profile api --plan
+npm run runner -- --profile api --queue 42
+npm run runner -- --profile api --minutes 90 --issues 2 --reserve 50 --battery 25 --draft-only
+npm run runner -- --profile api --pause
+npm run runner -- --profile api --resume
+npm run runner -- --profile api --report
+```
+
+A direct-mode draft blocked by conflicts can be requeued with `--queue-rebase NUMBER@FULL_SHA` after pushing one resolved commit based on current main in the original worktree. The saved claim, discussion, branch and exact revision must match. A review label alone cannot authorize pickup.
+
+Reports and locks live in a private per-target directory under `~/.automated-development`. The CLI prints its path. Protect reports like source code. Bind the dashboard to loopback only. Never expose its port to a network.
+
+## Optional integrations for direct delivery
+
+These are disabled by default. Add the relevant object to the ignored profile and restart. Use independent credentials and a dedicated destination for each project.
+
+**Slack** uses a `slack` object with `team` and `channel` IDs, `name` without the hash, and `workspace` as the workspace subdomain. Install [the bot manifest](slack-manifest.json) in the intended workspace. Invite it only to the matching unshared channel. Create a private `.env` with permissions 600 in the printed state directory. Set SLACK_BOT_TOKEN there. Optionally add SLACK_NOTIFY_USER_ID and SLACK_ANSWERS=true to let that member answer a pending question with an `answer:` thread reply. The listener may update GitHub and requeue answered issues while the dashboard is open. It does not start a run. Enable reporting in the dashboard or use `--slack`.
+
+**GitHub Projects** uses a `project` object with `kind` (user or organization), `owner`, numeric `number`, node `id` and numeric `autoClose` workflow number. Use a private target and dedicated private project with auto-close disabled. Configure Priority options P1, P2 and P3. Status options must match [the board mapping](project-sync.mjs). Dashboard startup enables sync including writes. Only a verified move by the configured login to Ready for development after activation can add a new issue. Do not configure this integration until board writes are authorized.
+
+## Test the runner
+
+Run `npm test` for the offline suites and `npm run test:ui` for an isolated headless dashboard with fictional issues. The browser test uses installed Chrome or Playwright Chromium. No target profile is needed for these suites.

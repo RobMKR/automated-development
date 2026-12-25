@@ -1,0 +1,20 @@
+{
+  "name": "automated-development",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "setup": "node cli.mjs setup",
+    "start": "node cli.mjs dashboard",
+    "runner": "node cli.mjs runner",
+    "verify": "node cli.mjs verify",
+    "test": "node --test *.test.mjs",
+    "test:ui": "node cli.mjs test-ui"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1"
+  }
+}

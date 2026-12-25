@@ -1,0 +1,656 @@
+import { chromium } from 'playwright';
+import assert from 'node:assert/strict';
+import { serverFor, startArgs } from './dashboard.mjs';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+const port = 47192;
+const app = 'http://127.0.0.1:' + port;
+const state = {
+  live: false,
+  labels: ['P1: High', 'P2: Medium', 'P3: Low', 'bug', 'Post-MVP'],
+  issues: [
+    {
+      number: 311,
+      created_at: '2026-12-21T08:00:00Z',
+      labels: ['P1: High', 'bug'],
+      title: 'Show verified arrival times on customer booking cards',
+      priority: 'P1',
+      order: -1,
+    },
+  ],
+  usage: { left: 88, models: { Astra: 'gpt-6.3-astra', Sol: 'gpt-6.2-sol' } },
+  battery: 84,
+};
+const actions = [];
+let delayNextRead = false,
+  failWrite = false;
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const fixture = serverFor(
+  {
+    async status() {
+      const snapshot = structuredClone(state);
+      if (delayNextRead) {
+        delayNextRead = false;
+        await pause(1150);
+      }
+      return snapshot;
+    },
+    async action(op, d) {
+      actions.push(op);
+      if (['queue', 'remove'].includes(op)) {
+        await pause(400);
+        if (failWrite) {
+          failWrite = false;
+          throw Error('Simulated write error');
+        }
+        const issue = state.issues.find((i) => i.number === d.number);
+        if (issue.canRequeue || issue.waitFor) {
+          assert.equal(d.from, issue.state);
+          assert.equal(d.waitFor, issue.waitFor);
+        }
+        issue.order = op === 'queue' && !issue.waitFor ? 0 : -1;
+        issue.state = op === 'queue' ? 'ready' : undefined;
+        issue.canRequeue = false;
+        return { issues: state.issues };
+      }
+      if (['pause', 'after', 'continue', 'resume'].includes(op)) {
+        assert.equal(d.id, state.control.id);
+        state.control.mode = { pause: 'pausing', after: 'draining', continue: 'running', resume: 'running' }[
+          op
+        ];
+        state.live = true;
+      }
+      if (op === 'resume-issue') {
+        assert.equal(d.number, 321);
+        assert.equal(d.issues, 1);
+        assert.equal(d.head, state.issues[0].resumeHead);
+        assert.equal(d.slack, false);
+        state.live = true;
+        state.control = { id: 'restored', mode: 'running' };
+      }
+      if (op === 'start') {
+        state.control = { id: 'example', mode: 'running' };
+        const args = startArgs(d);
+        assert.ok(args.includes('20'));
+        assert.ok(args.includes('90'));
+        assert.equal(d.slack, false);
+        assert.ok(args.includes(d.order));
+        assert.match(d.order, /^date-desc,priority-asc(:80,85,30,32)?$/);
+        state.live = true;
+        state.report = {
+          started: new Date().toISOString(),
+          items: [{ ...state.issues[0], stage: 'implement', round: 1, status: 'running' }],
+          config: {
+            order: d.order,
+            maxHours: 1.5,
+            maxRounds: 3,
+            maxIssues: 10,
+            autoMerge: true,
+            slack: false,
+            stopAtPercent: 20,
+            batteryPercent: 25,
+          },
+          events: [{ time: new Date().toISOString(), number: 311, stage: 'implement', status: 'running' }],
+        };
+      }
+      if (op === 'stop') {
+        state.live = false;
+        state.control = { mode: 'idle' };
+        state.report.stop = 'Stop requested';
+        state.report.finished = new Date().toISOString();
+      }
+    },
+  },
+  port,
+);
+fixture.listen(port, '127.0.0.1');
+await once(fixture, 'listening');
+let browser;
+try {
+  const exe = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  browser = await chromium.launch({ headless: true, executablePath: existsSync(exe) ? exe : undefined });
+  const page = await browser.newPage({ hasTouch: true, viewport: { width: 1360, height: 880 } });
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.route('**/*', (r) =>
+    r
+      .request()
+      .url()
+      .startsWith(app + '/')
+      ? r.continue()
+      : r.abort(),
+  );
+  page.setDefaultTimeout(10000);
+  await page.goto(app);
+  await page.waitForSelector('.local.on');
+  assert.ok(await page.isDisabled('#start'));
+  state.issues.push(
+    {
+      number: 156,
+      title: 'Check vehicle measurements',
+      priority: 'P2',
+      created_at: '2026-12-22T08:00:00Z',
+      labels: ['P2: Medium'],
+      order: -1,
+    },
+    {
+      number: 155,
+      title: 'Publish machine documents',
+      priority: 'P1',
+      created_at: '2026-12-22T10:00:00Z',
+      labels: ['P1: High'],
+      order: -1,
+    },
+    {
+      number: 157,
+      title: 'Delivery estimate',
+      priority: 'P1',
+      created_at: '2026-12-23T10:00:00Z',
+      labels: ['P1: High', 'Post-MVP'],
+      reason: 'Deferred',
+      order: -1,
+    },
+  );
+  const reload = () => page.evaluate(() => import('/app.js').then((m) => m.load()));
+  await reload();
+  await page.click('#add');
+  const shown = () =>
+    page
+      .locator('#choices .number')
+      .allTextContents()
+      .then((rows) => rows.map((v) => v.trim()));
+  assert.deepEqual(await shown(), ['#311', '#155', '#157', '#156']);
+  await page.selectOption('#eligible', 'ready');
+  await page.click('#priorities .P1');
+  await page.selectOption('#labelFilter', 'bug');
+  assert.deepEqual(await shown(), ['#311']);
+  await page.selectOption('#eligible', 'blocked');
+  assert.deepEqual(await shown(), []);
+  await page.click('#resetFilters');
+  await page.selectOption('#secondarySort', 'date-desc');
+  assert.deepEqual(await shown(), ['#157', '#155', '#311', '#156']);
+  await page.click('#swapOrder');
+  assert.deepEqual(await shown(), ['#157', '#155', '#156', '#311']);
+  assert.match(await page.textContent('#queueOrder'), /P1 first.*oldest/);
+  await page.click('#applyOrder');
+  assert.match(await page.textContent('#queueOrder'), /newest first.*P1 first/);
+  assert.equal(actions.length, 0);
+  await page.selectOption('#primarySort', 'priority-desc');
+  assert.equal(await page.inputValue('#secondarySort'), 'date-desc');
+  await page.selectOption('#eligible', 'ready');
+  assert.deepEqual(await shown(), ['#156', '#155', '#311']);
+  for (const width of [920, 320]) {
+    await page.setViewportSize({ width, height: 720 });
+    assert.ok(await page.locator('#picker').evaluate((d) => d.scrollWidth <= d.clientWidth));
+    assert.ok(
+      await page
+        .locator('#choices .badge, #choices button')
+        .evaluateAll((nodes) => nodes.every((n) => n.clientHeight < 44 && n.clientWidth >= n.scrollWidth)),
+    );
+    if (process.env.AUTOMATION_TEST_SCREENSHOTS)
+      await page
+        .locator('#picker')
+        .screenshot({ path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/picker-' + width + '.png' });
+  }
+  await page.click('#close');
+  await page.setViewportSize({ width: 1360, height: 880 });
+  state.issues.splice(1);
+  await reload();
+  await page.reload();
+  await page.waitForSelector('.local.on');
+  assert.match(await page.textContent('#queueOrder'), /newest first.*P1 first/);
+  delayNextRead = true;
+  const poll = page.waitForRequest((r) => r.url().endsWith('/api/status'));
+  await page.evaluate(() => {
+    void import('/app.js').then((m) => m.load());
+  });
+  await poll;
+  await page.locator('#add').focus();
+  await page.keyboard.press('Enter');
+  await page.fill('#search', '311');
+  await page.click('#choices button');
+  await page.waitForSelector('#saving:visible');
+  assert.equal(await page.textContent('#count'), '1');
+  assert.ok(await page.isEnabled('#add'));
+  assert.ok(await page.isDisabled('#start'));
+  await page.waitForSelector('#items button');
+  await pause(1200);
+  assert.equal(await page.textContent('#count'), '1');
+  failWrite = true;
+  await page.click('#items button');
+  await page.waitForSelector('#saving:visible');
+  assert.equal(await page.textContent('#count'), '0');
+  await page.waitForSelector('#message:visible');
+  await page.waitForSelector('#items button');
+  assert.equal(await page.textContent('#count'), '1');
+  await page.click('#items button');
+  await page.waitForSelector('#saving:visible');
+  await page.waitForSelector('#saving:visible', { state: 'hidden' });
+  assert.equal(await page.textContent('#count'), '0');
+  assert.ok(await page.isDisabled('#start'));
+  await page.click('#add');
+  await page.click('#choices button');
+  await page.fill('#minutes', '90');
+  await page.fill('#reserve', '20');
+  await page.waitForSelector('#saving', { state: 'hidden' });
+  state.battery = 10;
+  state.onAC = false;
+  await reload();
+  assert.ok(await page.isDisabled('#start'));
+  assert.match(await page.textContent('#hint'), /Battery/);
+  assert.ok(await page.locator('#batterybar.low').count());
+  state.onAC = true;
+  await reload();
+  assert.ok(await page.isEnabled('#start'));
+  assert.match(await page.textContent('#batteryInfo'), /AC power/);
+  assert.equal(await page.locator('#batterybar.low').count(), 0);
+  state.onAC = false;
+  await reload();
+  assert.ok(await page.isDisabled('#start'));
+  state.onAC = true;
+  await reload();
+  await page.click('#start');
+  await page.waitForSelector('#stop:visible');
+  assert.ok((await page.textContent('#task')).includes('Sol'));
+  assert.equal(await page.locator('[aria-current="step"]').count(), 1);
+  const ago = (seconds) => new Date(Date.now() - seconds * 1000).toISOString();
+  const question = {
+    number: 310,
+    priority: 'P1',
+    title: 'Set a reminder before a booking starts',
+    order: -1,
+    state: 'needs-input',
+  };
+  state.issues.push(
+    question,
+    {
+      number: 312,
+      priority: 'P1',
+      title: 'Display operating hours in the provider dashboard',
+      order: 1,
+      state: 'ready',
+    },
+    { number: 313, priority: 'P2', title: 'Remember the latest machinery filter', order: 2, state: 'ready' },
+  );
+  const report = state.report;
+  report.started = ago(1620);
+  const active = report.items[0];
+  active.activity = 'Inspecting the project';
+  active.lastActivity = ago(4);
+  report.items.unshift(
+    { number: 309, status: 'merged' },
+    { ...question, status: 'needs-input', reason: 'How early should we remind customers?' },
+  );
+  report.events = [
+    { time: ago(600), number: 309, stage: 'merge', status: 'merged' },
+    { time: ago(490), number: 310, stage: 'triage', status: 'needs-input' },
+    { time: ago(472), number: 311, stage: 'triage', status: 'running' },
+    { time: ago(325), number: 311, stage: 'implement', round: 1, status: 'running' },
+  ];
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  assert.equal(await page.textContent('#stages li:first-child time'), '02:27');
+  assert.match(await page.textContent('#workFeed'), /Inspecting the project/);
+  const stage = report.events.at(-1);
+  stage.heartbeat = ago(12);
+  active.lastActivity = ago(134);
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  assert.match(await page.textContent('#workHealth'), /Quiet/);
+  stage.heartbeat = ago(95);
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  assert.match(await page.textContent('#workHealth'), /overdue/);
+  stage.heartbeat = ago(2);
+  active.activity = 'Checking syntax and types';
+  active.lastActivity = ago(4);
+  stage.actions = [
+    { time: ago(81), label: 'Searching the codebase' },
+    {
+      time: ago(53),
+      label: 'Edited project files',
+      files: ['packages/ui/checkout.tsx', 'apps/api/src/bookings.ts'],
+    },
+    { time: ago(29), label: 'Inspecting the Git changes' },
+    { time: active.lastActivity, label: active.activity },
+  ];
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  assert.match(await page.textContent('#workHealth'), /Recent activity/);
+  assert.match(await page.textContent('#workTiming'), /Runner heartbeat/);
+  assert.match(await page.textContent('#workFeed'), /checkout.tsx/);
+  assert.equal(await page.textContent('#attempts'), '3 / 10');
+  assert.equal(await page.locator('#attemptbar').evaluate((el) => el.value), 30);
+  assert.ok(await page.evaluate(() => document.getAnimations().some((a) => a.playState === 'running')));
+  await page.focus('#attention');
+  await page.keyboard.press('Enter');
+  assert.match(await page.textContent('#items'), /How early/);
+  await page.click('#queue');
+  await page.evaluate(() => window.scrollTo(0, 0));
+  for (const width of [1360, 941, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 890 });
+    await page.waitForTimeout(350);
+    assert.ok(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      'overflow at ' + width,
+    );
+    if (process.env.AUTOMATION_TEST_SCREENSHOTS)
+      await page.screenshot({
+        path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/dashboard-' + width + '.png',
+        fullPage: true,
+      });
+  }
+  active.stage = 'local';
+  active.activity = 'Playwright browser tests';
+  active.pr = 314;
+  report.events.push({ time: ago(50), number: 311, stage: 'local', round: 1, status: 'running' });
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  assert.match(await page.textContent('[aria-current="step"]'), /Local/);
+  assert.equal(await page.textContent('#progress'), active.activity);
+  assert.doesNotMatch(await page.textContent('#workFeed'), /checkout.tsx/);
+  assert.match(await page.textContent('#refs'), /PR #314/);
+  report.events.at(-1).result = 'Playwright failed';
+  active.stage = 'review';
+  active.activity = 'Inspecting the Git changes';
+  report.events.push({ time: ago(1), number: 311, stage: 'review', round: 1, status: 'running' });
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  assert.equal(await page.textContent('#stages .failed b'), 'Failed');
+  await page.click('#log');
+  assert.match(await page.textContent('#items'), /Playwright failed/);
+  active.stage = 'update';
+  active.activity = null;
+  report.events.push({ time: ago(1), number: 311, stage: 'update', round: 1, status: 'running' });
+  await reload();
+  assert.match(await page.textContent('#task'), /Updating the PR from main/);
+  active.stage = 'recheck';
+  active.round = 2;
+  report.events.push({ time: ago(0), number: 311, stage: 'recheck', round: 2, status: 'running' });
+  await reload();
+  assert.match(await page.textContent('#round'), /Round 1 \/ 3 · Revision 2/);
+  assert.equal(await page.locator('#stages .failed').count(), 0);
+  active.stage = 'fix';
+  active.round = 3;
+  report.events.push({
+    time: ago(0),
+    number: 311,
+    stage: 'fix',
+    round: 3,
+    reviewRound: 1,
+    testFix: 1,
+    status: 'running',
+  });
+  await reload();
+  assert.match(await page.textContent('#round'), /Round 1 \/ 3 · Test fix 1 \/ 3/);
+  assert.match(await page.textContent('#task'), /Sol is fixing failed local checks/);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.waitForFunction(() => !document.getAnimations().length);
+  await page.route('**/api/status', (route) => route.abort());
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  await page.waitForSelector('#offline:visible');
+  assert.ok(await page.isDisabled('#stop'));
+  await page.unroute('**/api/status');
+  await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  assert.ok(await page.isEnabled('#stop'));
+  assert.equal(await page.textContent('#state'), 'Running');
+  await page.click('#configure');
+  assert.ok(await page.locator('#settingsTitle').evaluate((el) => el === document.activeElement));
+  await page.click('#backTop');
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.focus('#after');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#continue:visible');
+  assert.match(await page.textContent('#runNotice'), /Stopping after this issue/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.click('#continue');
+  await page.click('#pause');
+  await page.waitForSelector('#continue:visible');
+  assert.match(await page.textContent('#runNotice'), /Pause requested/);
+  state.live = false;
+  state.control = { mode: 'paused', number: 311, id: 'example', remaining: 60000 };
+  await reload();
+  assert.equal(await page.textContent('#state'), 'Paused');
+  assert.match(await page.textContent('#task'), /Resume #311/);
+  assert.ok(await page.isHidden('#start'));
+  await page.reload();
+  await page.waitForSelector('#resume:visible');
+  await page.route('**/api/status', (r) => r.abort());
+  await reload();
+  assert.ok(await page.isDisabled('#resume'));
+  await page.unroute('**/api/status');
+  await reload();
+  await page.click('#resume');
+  await page.waitForSelector('#stop:visible');
+  await page.setViewportSize({ width: 1360, height: 880 });
+  await page.click('#stop');
+  await page.waitForSelector('#start:visible');
+  assert.ok(await page.isHidden('#liveWork'));
+  assert.deepEqual(actions, [
+    'queue',
+    'remove',
+    'remove',
+    'queue',
+    'start',
+    'after',
+    'continue',
+    'pause',
+    'resume',
+    'stop',
+  ]);
+  state.report = null;
+  state.issues = ['needs-input', 'blocked'].map((status, index) => ({
+    number: 321 + index,
+    title: 'Restore paused work ' + index,
+    state: status,
+    priority: 'P1',
+    waitFor: 325,
+    next: 324,
+    reason: 'Unfinished dependency #325',
+    order: -1,
+    dependency: 'Provider terms',
+    canRequeue: true,
+  }));
+  await page.setViewportSize({ width: 360, height: 740 });
+  await reload();
+  await page.click('#queue');
+  const rows = page.locator('#items .issue');
+  const retry = page.getByRole('button', { name: 'Queue after #325' });
+  assert.equal(await retry.count(), 2);
+  assert.match(await rows.first().textContent(), /Waiting for #325.*Requires #324/);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  failWrite = true;
+  await retry.first().click();
+  await rows.first().getByRole('alert').waitFor();
+  assert.match(await rows.first().textContent(), /Simulated write error/);
+  await retry.first().press('Enter');
+  await rows.first().getByText('Waiting', { exact: true }).waitFor();
+  assert.equal(await rows.first().getByRole('alert').count(), 0);
+  await retry.click();
+  await rows.filter({ hasText: '#322 ' }).getByText('Waiting', { exact: true }).waitFor();
+  assert.equal(await page.textContent('#count'), '2');
+  assert.match(await page.textContent('#queueOrder'), /0 ready · 2 waiting/);
+  assert.ok(await page.isDisabled('#start'));
+  assert.equal(await page.getByRole('button', { name: 'Remove' }).count(), 2);
+  Object.assign(state.issues[1], { state: 'blocked', canRequeue: true, reason: null, waitFor: undefined });
+  await reload();
+  await page.getByRole('button', { name: 'Requeue' }).click();
+  await page.getByText('Queued', { exact: true }).waitFor();
+  assert.equal(await page.textContent('#count'), '2');
+  state.issues.push({
+    number: 325,
+    title: 'Provider terms',
+    priority: 'P1',
+    order: -1,
+    reason: 'Unfinished dependency #324',
+    waitFor: 324,
+    dependency: 'Version official documents',
+  });
+  await reload();
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.click('#add');
+  await page.click('#resetFilters');
+  await page.fill('#search', '#325');
+  const queueAfter = page.getByRole('button', { name: 'Queue after #324' });
+  await queueAfter.waitFor();
+  assert.ok(await page.locator('#picker').evaluate((d) => d.scrollWidth <= d.clientWidth));
+  await queueAfter.press('Enter');
+  await page
+    .locator('#items .issue')
+    .filter({ hasText: '#325 Provider terms' })
+    .getByText('Waiting', { exact: true })
+    .waitFor();
+  assert.equal(await page.textContent('#count'), '3');
+  assert.match(await page.textContent('#hint'), /1 ready · 2 waiting/);
+  // Confirm manual order in both the preview and the actual Start payload.
+  state.issues = [80, 30, 32, 85].map((number) => ({
+    number,
+    title: 'Task ' + number + ' with a longer title for narrow screens',
+    priority: 'P1',
+    state: 'ready',
+    order: number === 80 ? 0 : -1,
+    waitFor: number === 80 ? undefined : number === 85 ? 80 : 85,
+    dependency: 'Required task',
+  }));
+  state.battery = 90;
+  await page.setViewportSize({ width: 1360, height: 900 });
+  await reload();
+  const beforeMove = actions.length;
+  const grip = (id) => page.locator('[data-move="' + id + '"]');
+  const ids = () => page.locator('#items .grip').evaluateAll((nodes) => nodes.map((n) => +n.dataset.move));
+  const point = async (id) => {
+    const rect = await grip(id).boundingBox();
+    return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
+  };
+  await page.locator('#items').evaluate((node) => node.scrollIntoView({ block: 'center' }));
+  assert.deepEqual(await ids(), [80, 85, 32, 30]);
+  assert.ok(await grip(80).isDisabled());
+  assert.ok(await grip(85).isDisabled());
+  const start = await point(30);
+  const end = await point(80);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 8 });
+  await page.mouse.up();
+  assert.deepEqual(await ids(), [80, 85, 30, 32]);
+  assert.match(await page.textContent('#queueOrder'), /Manual order/);
+  assert.match(await page.textContent('#refs'), /#80/);
+  assert.match(await page.locator('#items .issue:has(.next)').textContent(), /#80 /);
+  assert.equal(await page.textContent('#count'), '4');
+  assert.match(await page.textContent('#queueOrder'), /1 ready · 3 waiting/);
+  assert.ok(await page.isEnabled('#start'));
+  // The previous dashboard saved inverted orders. Repair them on first load.
+  await page.evaluate(() =>
+    localStorage.setItem('test-owner/sample-app:direct:order', 'date-desc,priority-asc:30,85,80,32'),
+  );
+  await page.reload();
+  await page.waitForSelector('.local.on');
+  assert.deepEqual(await ids(), [80, 85, 30, 32]);
+  await page.locator('#items').evaluate((node) => node.scrollIntoView({ block: 'center' }));
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem('test-owner/sample-app:direct:order')),
+    'date-desc,priority-asc:80,85,30,32',
+  );
+  const a = await point(30),
+    b = await point(32);
+  await page.mouse.move(a.x, a.y);
+  await page.mouse.down();
+  await page.mouse.move(b.x, b.y, { steps: 5 });
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  assert.deepEqual(await ids(), [80, 85, 30, 32]);
+  assert.equal(await page.locator('.dragging').count(), 0);
+  await grip(30).press('End');
+  assert.deepEqual(await ids(), [80, 85, 32, 30]);
+  await page.keyboard.press('ArrowUp');
+  assert.deepEqual(await ids(), [80, 85, 30, 32]);
+  await grip(32).click();
+  assert.deepEqual(await page.locator('#positionPicker option').allTextContents(), [
+    'Position 3',
+    'Position 4',
+  ]);
+  await page.selectOption('#positionPicker', '2');
+  await grip(32).press('Home');
+  await grip(32).press('ArrowUp');
+  assert.deepEqual(await ids(), [80, 85, 32, 30]);
+  await page.click('#autoOrder');
+  assert.deepEqual(await ids(), [80, 85, 32, 30]);
+  assert.match(await page.textContent('#queueOrder'), /newest first.*P1 first/);
+  await page.setViewportSize({ width: 320, height: 810 });
+  await page.locator('#items').evaluate((node) => node.scrollIntoView({ block: 'center' }));
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type, point) =>
+    cdp.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: point ? [point] : [],
+    });
+  const first = await point(30);
+  const third = await point(80);
+  await touch('touchStart', first);
+  await touch('touchMove', third);
+  await touch('touchEnd');
+  assert.deepEqual(await ids(), [80, 85, 30, 32]);
+  assert.ok(await page.locator('#items').evaluate((n) => n.scrollWidth <= n.clientWidth));
+  assert.equal(actions.length, beforeMove);
+  if (process.env.AUTOMATION_TEST_SCREENSHOTS)
+    await page
+      .locator('#items')
+      .screenshot({ path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/queue-mobile.png' });
+  await page.setViewportSize({ width: 1360, height: 900 });
+  if (process.env.AUTOMATION_TEST_SCREENSHOTS)
+    await page.locator('#items').screenshot({ path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/queue.png' });
+  const sent = page.waitForRequest((r) => r.url().endsWith('/api/start'));
+  await page.click('#start');
+  assert.equal((await sent).postDataJSON().order, 'date-desc,priority-asc:80,85,30,32');
+  await page.waitForSelector('#stop:visible');
+  await page.click('#queue');
+  assert.equal(await page.locator('.grip').count(), 0);
+  await page.click('#stop');
+  await page.waitForSelector('#start:visible');
+  await page.click('#add');
+  await page.click('#resetFilters');
+  await page.click('#applyOrder');
+  await page.click('#close');
+  assert.match(await page.textContent('#queueOrder'), /P1 first.*oldest/);
+  assert.deepEqual(await ids(), [80, 85, 30, 32]);
+  // One independent row lets the prerequisite move, but never below its dependents.
+  state.issues.push({ number: 20, title: 'Independent', state: 'ready', order: 0, priority: 'P1' });
+  await reload();
+  assert.deepEqual(await ids(), [20, 80, 85, 30, 32]);
+  await grip(80).press('Home');
+  assert.deepEqual(await ids(), [80, 20, 85, 30, 32]);
+  await grip(80).press('End');
+  assert.deepEqual(await ids(), [20, 80, 85, 30, 32]);
+  state.issues = [
+    {
+      number: 321,
+      state: 'review',
+      title: 'Continue interrupted review',
+      order: -1,
+      pr: 501,
+      resumeHead: 'd'.repeat(40),
+    },
+  ];
+  await page.setViewportSize({ width: 375, height: 800 });
+  await reload();
+  const resumeRow = page.getByRole('button', { name: 'Resume #321', exact: true });
+  await resumeRow.waitFor();
+  assert.ok(await page.isDisabled('#start'));
+  assert.ok(await page.getByText('View PR #501', { exact: false }).isVisible());
+  state.control = { mode: 'paused', id: 'other' };
+  await reload();
+  assert.equal(await resumeRow.count(), 0);
+  state.control = { mode: 'idle' };
+  await reload();
+  const beforeResume = actions.length;
+  page.once('dialog', (d) => d.dismiss());
+  await resumeRow.click();
+  assert.equal(actions.length, beforeResume);
+  page.once('dialog', (d) => d.accept());
+  await resumeRow.press('Enter');
+  await page.waitForSelector('#stop:visible');
+  assert.deepEqual(actions.slice(beforeResume), ['resume-issue']);
+  await page.click('#queue');
+  assert.equal(await resumeRow.count(), 0);
+  assert.deepEqual(errors, []);
+  console.log(
+    'Isolated UI passed: keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',
+  );
+} finally {
+  await browser?.close();
+  fixture.close();
+}

@@ -1,0 +1,17 @@
+{
+  "display_information": {
+    "name": "Automated Development",
+    "description": "Reports issue progress and collects clarification replies from the designated user."
+  },
+  "features": {
+    "bot_user": {
+      "display_name": "Automated Development",
+      "always_online": false
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": ["channels:read", "chat:write", "channels:history", "reactions:write"]
+    }
+  }
+}

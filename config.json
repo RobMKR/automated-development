@@ -1,0 +1,10 @@
+{
+  "maxHours": 8,
+  "maxIssues": 10,
+  "maxRounds": 3,
+  "batteryPercent": 25,
+  "stopAtPercent": 60,
+  "pollSeconds": 30,
+  "stageMinutes": 45,
+  "checkMinutes": 25
+}

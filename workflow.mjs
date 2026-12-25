@@ -1,0 +1,574 @@
+import { settings } from './settings.mjs';
+import { createHash } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
+import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
+import { names, prefix, dependencies, priority, relatedPull } from './issue-selector.mjs';
+
+const maxTestFixes = 3;
+const record = (i) => ({
+  number: i.number,
+  title: i.title,
+  body: i.body,
+  state: i.state,
+  labels: names(i)
+    .filter((l) => !l.startsWith(prefix))
+    .sort(),
+});
+const comment = (c) => ({
+  id: c.id,
+  login: c.user.login,
+  body: c.body,
+  url: c.html_url,
+  updated: c.updated_at,
+});
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+async function context(gh, issue, cutoff) {
+  const parent = Number(issue.body?.match(/^Epic #(\d+)/)?.[1]);
+  const related = [];
+  for (const n of [parent, ...dependencies(issue.body)].filter(Boolean)) {
+    const i = await gh.issue(n);
+    if (cutoff) check(Date.parse(i.updated_at) < cutoff, `Related issue #${n} changed since triage`);
+    if (n !== parent)
+      check(i.state === 'closed' && i.state_reason === 'completed', 'Unfinished dependency #' + n);
+    related.push({ ...record(i), comments: (await gh.comments(n)).map(comment) });
+  }
+  return { issue: record(issue), comments: (await gh.comments(issue.number)).map(comment), related };
+}
+
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+export async function scopeSnapshot(gh, issue, item, cutoff) {
+  const data = await context(gh, issue, cutoff);
+  const recordedIds = new Set(item.handoffs.filter((h) => !h.local && h.n === issue.number).map((h) => h.id));
+  data.comments = data.comments.filter((c) => !recordedIds.has(c.id));
+  if (cutoff)
+    check(
+      [...data.comments, ...data.related.flatMap((i) => i.comments)].every(
+        (c) => Date.parse(c.updated) < cutoff,
+      ),
+      'Discussion changed since triage',
+    );
+  return { data, hash: digest(data) };
+}
+
+// Each step records its next operation before yielding. A restart never
+// derives authority from a board position, a branch name or a stage label.
+export async function processIssue(item, issue, ctx) {
+  const { gh, workspace, save, config, worker, refresh, boundary = () => {} } = ctx;
+  const n = item.number;
+  const recovering = !!item.checkpoint;
+  const cp = (item.checkpoint ??= { step: 'claim' });
+  item.handoffs ??= [];
+  item.priority = priority(issue)[0];
+  item.url = web + '/issues/' + n;
+  const next = (step) => {
+    cp.step = step;
+    save();
+  };
+  const state = async (target) => {
+    if (item.label === target) return;
+    cp.transition = { from: item.label ?? 'ready', to: target };
+    save();
+    await gh.setState(n, target, cp.transition.from);
+    item.label = target;
+    delete cp.transition;
+    save();
+  };
+  const post = async (role, status, body) => {
+    if (gh.local) return gh.handoff(item, role, status, body);
+    const message = gh.message(item, role, status, body);
+    const sent = item.handoffs.find((h) => h.n === message.n && h.body === message.body);
+    if (sent) return sent.url;
+    cp.post = message;
+    save();
+    const url = await gh.handoff(item, role, status, body);
+    delete cp.post;
+    save();
+    return url;
+  };
+
+  if (recovering) {
+    if (cp.post) {
+      await gh.reconcilePost(item, cp.post);
+      delete cp.post;
+      save();
+    }
+    if (cp.transition) {
+      item.label = await gh.reconcileLabel(n, cp.transition);
+      delete cp.transition;
+      save();
+    }
+    if (item.pr && ['merge', 'merged'].includes(cp.step)) {
+      const live = await gh.pr(item.pr);
+      if (live.merged) {
+        check(
+          live.head.sha === item.head &&
+            live.base.ref === 'main' &&
+            live.merge_commit_sha &&
+            passedLocally(item),
+          'Verify interrupted merge',
+        );
+        item.merge = live.merge_commit_sha;
+        next('merged');
+      }
+    }
+  }
+
+  const finalize = async () => {
+    const merged = await gh.pr(item.pr);
+    check(
+      merged.merged && merged.head.sha === item.head && merged.merge_commit_sha === item.merge,
+      'Merge verification required',
+    );
+    const tip = (await gh.api('commits/main')).sha;
+    if (tip !== item.merge) {
+      const comparison = await gh.api('compare/' + item.merge + '...' + tip);
+      check(comparison.merge_base_commit?.sha === item.merge, 'Confirm resulting commit on main');
+    }
+    await workspace.sync(item);
+    check((await gh.issue(n)).state === 'closed', 'Merge succeeded but issue is still open');
+    await post(
+      'Coordinator',
+      'MERGED',
+      '[Squash commit](' +
+        web +
+        '/commit/' +
+        item.merge +
+        ') · Local checks passed. Reviewed in ' +
+        item.reviewRound +
+        ' round(s).',
+    );
+    await state(null);
+    item.status = 'merged';
+    delete item.checkpoint;
+    save();
+  };
+  if (cp.step === 'merged') return finalize();
+
+  const { data, hash } = await scopeSnapshot(gh, issue, item);
+  check(!cp.scope || cp.scope === hash, 'Scope, prerequisites or discussion changed since checkpoint');
+  cp.scope = hash;
+  const existing = (await gh.list('pulls?state=open')).filter(
+    (p) => relatedPull(n, p) || (p.head?.ref === item.branch && item.branch),
+  );
+  if (!item.pr && cp.step === 'draft' && existing.length === 1) {
+    const p = existing[0];
+    verifyTarget(p, { ...item, pr: p.number });
+    check(p.draft, 'Unexpected PR state');
+    item.pr = p.number;
+    item.prUrl = p.html_url;
+    save();
+  }
+  check(
+    existing.every((p) => item.pr && p.number === item.pr),
+    'Existing related PR ' +
+      existing.map((p) => p.html_url).join(' ') +
+      '. Resume manually to preserve review history',
+  );
+  if (!cp.authorized) {
+    await gh.queuedByOwner(n);
+    cp.authorized = true;
+    save();
+  }
+  const scope = async () => {
+    const current = await gh.issue(n);
+    check(
+      same(record(current), data.issue) &&
+        same(
+          names(current).filter((l) => l.startsWith(prefix)),
+          [prefix + item.label],
+        ),
+      'Issue changed or removed from queue',
+    );
+    const comments = await gh.comments(n);
+    const own = item.handoffs.filter((h) => !h.local && h.n === n);
+    for (const h of own)
+      verifyComment(
+        comments.find((c) => c.id === h.id),
+        h.body,
+      );
+    check(
+      same(comments.filter((c) => !own.some((h) => h.id === c.id)).map(comment), data.comments),
+      'Issue discussion changed. Fresh triage required',
+    );
+  };
+
+  const related = async () => {
+    const latest = await context(gh, await gh.issue(n));
+    check(same(latest.related, data.related), 'Parent or prerequisite changed');
+  };
+  if (recovering) {
+    if (item.label) await scope();
+    if (item.workerPid) {
+      try {
+        process.kill(item.workerPid, 0);
+        throw Error('Previous worker is still running');
+      } catch (e) {
+        if (e.code !== 'ESRCH') throw e;
+      }
+      delete item.workerPid;
+    }
+    if (item.path) await workspace.verifyRecovery(item);
+    if (item.pr) {
+      const pr = await gh.pr(item.pr);
+      verifyTarget(pr, cp.push && pr.head.sha === cp.push.head ? { ...item, head: cp.push.head } : item);
+      check(pr.draft || cp.step === 'merge', 'Draft changed outside the workflow');
+      await gh.verifyDiscussion(item, cp.step === 'merge');
+    }
+  }
+  ctx.onVerified?.();
+  const ask = async (stage, extra = {}) => {
+    item.stage = stage;
+    item.activity = null;
+    save();
+    await scope();
+    const result = await worker(
+      stage,
+      {
+        ...data,
+        base: item.base,
+        head: item.head,
+        round: item.round,
+        handoffs: item.handoffs,
+        ...extra,
+        ...(recovering && ['implement', 'fix'].includes(stage)
+          ? { resume: 'Inspect and continue partial edits in this worktree. Preserve unrelated work.' }
+          : {}),
+      },
+      item.path,
+    );
+    item.activity = null;
+    await scope();
+    if (result.status === 'BLOCKED') {
+      item.reason = result.report;
+      await post(result.role, 'BLOCKED', result.report);
+      throw Error('Worker blocked');
+    }
+    return result;
+  };
+  const stores = async (stage, step, extra) => {
+    cp.result = await ask(stage, extra);
+    next(step);
+  };
+  const updateIfNeeded = async () => {
+    if (gh.local) {
+      if ((await workspace.currentMain(item)) === item.base) return false;
+      await scope();
+      await related();
+      cp.prior = { head: item.head, base: item.base, sol: cp.sol };
+      item.stage = 'update';
+      item.ci = undefined;
+      next('update');
+      return true;
+    }
+    for (let retry = 0; ; retry++) {
+      const pr = await gh.pr(item.pr);
+      verifyTarget(pr, item);
+      check(pr.draft || cp.step === 'merge', 'Draft was changed outside the workflow');
+      const tip = await workspace.currentMain(item);
+      if (tip === item.base) {
+        if (pr.base.sha === tip) return false;
+        check(retry < 4, 'GitHub PR base does not match remote main');
+        await wait(1000, undefined, { signal: gh.signal });
+        continue;
+      }
+      await refresh(false);
+      await scope();
+      await related();
+      await gh.verifyDiscussion(item, false);
+      if (!pr.draft) await gh.draft(pr);
+      cp.prior = { head: item.head, base: item.base, sol: cp.sol };
+      item.stage = 'update';
+      item.activity = null;
+      item.ci = undefined;
+      next('update');
+      return true;
+    }
+  };
+  for (;;) {
+    // Keep the GitHub handoff and its associated state transition together.
+    if (['triage', 'code', 'local', 'checked', 'review', 'merge', 'update', 'recheck'].includes(cp.step))
+      boundary();
+    switch (cp.step) {
+      case 'claim':
+        await state('running');
+        if (!item.path) await workspace.create(item);
+        next('triage');
+        break;
+      case 'triage':
+        await stores('triage', 'decision');
+        break;
+      case 'decision': {
+        const a = cp.result;
+        cp.decision = await post('Astra', a.status, a.report);
+        if (a.status === 'NEEDS_CLARIFICATION') {
+          item.reason = a.report;
+          await state('needs-input');
+          item.status = 'needs-input';
+          delete item.checkpoint;
+          save();
+          return;
+        }
+        check(a.status === 'READY', 'No Astra readiness verdict');
+        await post(
+          'Sol',
+          'STARTED',
+          'Working on `' + item.branch + '` from [Astra’s scope](' + cp.decision + ').',
+        );
+        cp.previous = cp.decision;
+        item.reviewRound = 1;
+        item.testFix = 0;
+        item.round = 1;
+        next('code');
+        break;
+      }
+      case 'code':
+        await state('running');
+        await stores(item.round > 1 ? 'fix' : 'implement', 'publish', {
+          previous: cp.previous,
+          ci: item.ci,
+          testFix: item.testFix,
+          reviewRound: item.reviewRound,
+        });
+        break;
+      case 'publish': {
+        const result = cp.result;
+        check(result.status === (item.round > 1 ? 'FIXES' : 'IMPLEMENTED'), 'Missing Sol report');
+        await refresh(false);
+        await scope();
+        if (item.pr) {
+          const pr = await gh.pr(item.pr);
+          verifyTarget(pr, cp.push && pr.head.sha === cp.push.head ? { ...item, head: cp.push.head } : item);
+          check(pr.draft, 'Draft was changed outside the workflow');
+          await gh.verifyDiscussion(item, false);
+        }
+        cp.paths = await workspace.publish(item, save);
+        delete cp.push;
+        item.ci = undefined;
+        if (gh.local) {
+          next('local-report');
+          break;
+        }
+        if (!item.pr) {
+          item.prTitle = '#' + n + ' — ' + issue.title.replaceAll('@', '＠').slice(0, 150);
+          item.prBody =
+            'Closes #' +
+            n +
+            '\n\n[Approved scope](' +
+            cp.decision +
+            ')\n\n' +
+            result.report +
+            '\n\nThe coordinator runs isolated local checks on each revision. See the review below for test results and remaining risks.';
+        }
+        next('draft');
+        break;
+      }
+      case 'local-report':
+        cp.sol = await post('Sol', cp.result.status, cp.result.report);
+        await state('review');
+        next('local');
+        break;
+      case 'draft': {
+        if (!item.pr) {
+          const pr = await gh.api('pulls', 'POST', {
+            title: item.prTitle,
+            body: item.prBody,
+            head: item.branch,
+            base: 'main',
+            draft: true,
+          });
+          item.pr = pr.number;
+          item.prUrl = pr.html_url;
+          save();
+        }
+        const actual = await gh.pr(item.pr);
+        verifyTarget(actual, item);
+        check(actual.draft, 'Draft was changed outside the workflow');
+        cp.sol = await post(
+          'Sol',
+          cp.result.status,
+          '[Previous handoff](' +
+            cp.previous +
+            ')\n\n' +
+            cp.result.report +
+            '\n\nCoordinator verified the staged diff with `git diff --cached --check`. Local verification follows on this commit.',
+        );
+        if (item.round === 1)
+          await post('Coordinator', 'NOTE', '[Draft PR](' + item.prUrl + ') · [Sol report](' + cp.sol + ')');
+        await state('review');
+        next('local');
+        break;
+      }
+      case 'update':
+        cp.paths = await workspace.updateMain(item, save);
+        delete cp.push;
+        item.round++;
+        next('recheck');
+        break;
+      case 'recheck': {
+        if (!gh.local) {
+          const updated = await gh.pr(item.pr);
+          verifyTarget(updated, item);
+          check(updated.draft, 'Expected a draft after updating main');
+        }
+        await stores('recheck', 'rechecked', { prior: cp.prior, paths: cp.paths });
+        break;
+      }
+      case 'rechecked':
+        check(cp.result.status === 'FIXES', 'Missing Sol verification of updated branch');
+        cp.sol = await post(
+          'Sol',
+          'FIXES',
+          '[Previous Sol report](' +
+            cp.prior.sol +
+            (cp.prior.rebased ? ')\n\nVerified manual rebase onto `' : ')\n\nMerged main at `') +
+            item.base +
+            (cp.prior.rebased ? '` from `' : '` into `') +
+            cp.prior.head +
+            '`. Earlier checks and approvals do not apply to this revision.\n\n' +
+            cp.result.report,
+        );
+        next('local');
+        break;
+      case 'local':
+        if (await updateIfNeeded()) break;
+        item.stage = 'local';
+        item.ci = undefined;
+        save();
+        item.ci = await workspace.test(item, config.checkMinutes, (activity) => {
+          item.activity = activity;
+          item.lastActivity = new Date().toISOString();
+          save();
+        });
+        item.activity = null;
+        check(item.ci.head === item.head, 'Local results refer to a different commit');
+        next('checked');
+        break;
+      case 'checked': {
+        if (await updateIfNeeded()) break;
+        check(item.ci.head === item.head, 'Local results refer to a different commit');
+        if (passedLocally(item)) {
+          next('review');
+          break;
+        }
+        check(
+          item.ci.state === 'failed' && settings.checks.includes(item.ci.failed),
+          'Incomplete local verification',
+        );
+        const failure = 'Local `npm run ' + item.ci.failed + '` failed on `' + item.head + '`. ';
+        if (item.testFix >= maxTestFixes) {
+          item.reason =
+            failure + 'Sol exhausted all three test fixes. Inspect the local report before resuming.';
+          await post('Coordinator', 'BLOCKED', item.reason + ' [Latest Sol report](' + cp.sol + ')');
+          throw Error(item.reason);
+        }
+        await scope();
+        await related();
+        if (!gh.local) await gh.verifyDiscussion(item, false);
+        cp.previous = await post(
+          'Coordinator',
+          'NOTE',
+          failure +
+            '[Sol report](' +
+            cp.sol +
+            '). Returning to Sol for test fix ' +
+            (item.testFix + 1) +
+            ' of ' +
+            maxTestFixes +
+            ' before Astra review.',
+        );
+        item.testFix++;
+        item.round++;
+        next('code');
+        break;
+      }
+      case 'review':
+        check(passedLocally(item), 'Missing passing local tests');
+        if (await updateIfNeeded()) break;
+        await stores('review', 'verdict', { paths: cp.paths, ci: item.ci, sol: cp.sol });
+        break;
+      case 'verdict': {
+        if (await updateIfNeeded()) break;
+        const review = cp.result;
+        check(passedLocally(item), 'Missing passing local tests');
+        cp.previous = await post(
+          'Astra',
+          review.status,
+          '[Sol report](' +
+            cp.sol +
+            ') · Passed locally. ' +
+            item.ci.steps.join(', ') +
+            '.\n\n' +
+            review.report,
+        );
+        if (review.status === 'REQUEST_CHANGES') {
+          check(item.reviewRound < config.maxRounds, 'Review round limit reached');
+          item.reviewRound++;
+          item.testFix = 0;
+          item.round++;
+          next('code');
+          break;
+        }
+        check(review.status === 'APPROVE', 'Astra did not approve');
+        if (gh.local) {
+          await scope();
+          await related();
+          await state('reviewed');
+          item.status = 'reviewed';
+          delete item.checkpoint;
+          save();
+          return;
+        }
+        if (!config.autoMerge) {
+          item.status = 'draft';
+          delete item.checkpoint;
+          save();
+          return;
+        }
+        next('merge');
+        break;
+      }
+      case 'merge': {
+        if (await updateIfNeeded()) break;
+        item.stage = 'merge';
+        save();
+        await refresh(false);
+        await scope();
+        if ((await gh.pr(item.pr)).draft) {
+          const pr = await gh.verifyGate(item, false);
+          if (!pr) {
+            check(await updateIfNeeded(), 'PR base changed during approval');
+            break;
+          }
+          await gh.ready(pr);
+        }
+        await scope();
+        await related();
+        await refresh(false);
+        if (await updateIfNeeded()) break;
+        const final = await gh.verifyGate(item, true);
+        if (await updateIfNeeded()) break;
+        check(final, 'PR base changed during merge');
+        let m;
+        try {
+          m = await gh.api('pulls/' + item.pr + '/merge', 'PUT', { sha: item.head, merge_method: 'squash' });
+          check(m.merged && m.sha, 'GitHub declined merge');
+        } catch (error) {
+          const live = await gh.pr(item.pr);
+          if (live.merged && live.head.sha === item.head && live.merge_commit_sha)
+            m = { sha: live.merge_commit_sha };
+          else if (live.state === 'open' && (await updateIfNeeded())) break;
+          else throw error;
+        }
+        item.merge = m.sha;
+        next('merged');
+        break;
+      }
+      case 'merged':
+        return finalize();
+      default:
+        throw Error('Unknown checkpoint. Inspect the worktree before resuming.');
+    }
+  }
+}

@@ -1,6 +1,32 @@
 # Automated Development audit and improvement roadmap
 
-**Milestone 1 — Supervised self-development (in progress)**
+## Milestone 2 — Inbox 2.0 and an offline dashboard (next)
+
+An operator coming back to the Mac should be able to tell what finished, what needs attention and what to do next, even with all services disconnected. Keep one dashboard per profile and use the existing private history. Preserve the installed inbox and all recovery, reply and approval safeguards.
+
+### What we observed
+
+The installed inbox preserved earlier batches and both profiles delivered generic notifications. In an isolated desktop and 390 px mobile review, a 15-message thread had 16 read buttons. Long revisions pushed the conversation down the screen. Reviewed, blocked and waiting runs all led with “Issue limit reached.” A port alone required memorizing the project mapping. Opening local history without service access required a temporary server.
+
+### Delivery order
+
+| Priority | GitHub issue | What must work |
+|---|---|---|
+| P1 | [1 · Offline dashboard](https://github.com/RobMKR/automated-development/issues/1) | One documented `npm start -- --profile NAME --offline` command opens Inbox on loopback. No remote reads, account checks, target access, recovery, worker launches or notification delivery. The server permits local history, read receipts and private alert preferences only. Clarifications remain visible. |
+| P1 | [2 · Conversations and unread controls](https://github.com/RobMKR/automated-development/issues/2) | Compact, accessible threads name Sol, Astra, coordinator or operator when known. Show meaningful safe summaries, distinct outcomes and expandable details. Preserve search, drafts and keyboard focus. Include an unread filter and explicit bulk read across pages that leaves concurrent arrivals unread and questions pending. |
+| P1 | [3 · Run outcomes and navigation](https://github.com/RobMKR/automated-development/issues/3) | Lead with the outcome, explain blockers and the next safe action, then show the stop condition. Link runs and threads in both directions. Distinguish a review from human acceptance or installation. Include elapsed time and observed weekly allowance change in percentage points when trustworthy. Never infer a bill or per-run cost from a shared account. |
+| P1 | [4 · Project names in alerts](https://github.com/RobMKR/automated-development/issues/4) | Use an optional short, locally configured name for each profile, with port fallback. Preserve existing fingerprints, preferences and read receipts. Keep lock-screen text generic. No notification on reading historical events. |
+
+### Supervised release criteria
+
+- Use the public issues for product scope and a separate local task for execution. GitHub numbers and private issue numbers are independent. Never copy private screenshots, prompts, profiles, logs or reports into public issues. Keep code local and use a 30% weekly reserve for this milestone.
+- Before each workflow start, obtain the operator's go-ahead. Run Sol, isolated unit and Git tests, headless Chromium and independent Astra review against each candidate. Keep installation a separate step. Never replace a live coordinator or silently activate an unreviewed change.
+- Compare before and after screenshots with fictional data at desktop and phone widths. Check keyboard navigation, focus during refresh, reduced motion, empty and mixed states, independent unread and pending counts, profile isolation, reconnect, denied notification delivery and the offline API allowlist. Retain evidence locally.
+- Record the reviewed revision and its test evidence. On installation reconcile the actual local commit with the approved revision and the self-development baseline. Keep GitHub publication separate.
+
+## Milestone 1 — Supervised self-development (completed)
+
+The pilot reached independent approval on local issue 4 at `561dd2e`. The operator installed it, confirmed test banners on two independent profiles and opened the archived issue and run views. The original checkpoint correctly retains its historical human-review status. This supervised result does not establish unattended readiness.
 
 Use the platform to propose its own improvements. The installed coordinator runs the existing workflow against an independent clone. The coordinator tests candidate code in disposable containers. A person decides whether to accept and install each revision. Keep all three projects local-only and supervised.
 
@@ -13,7 +39,7 @@ Use the platform to propose its own improvements. The installed coordinator runs
 | 1c. Reliability before pilot | Test launch intent, interrupted claims, local commit recovery and credential containment with disposable fixtures. | 1b, A1–A5, B3 | The offline suite and container checks pass, recovery preserves authorization and no candidate alters the running coordinator. Document any remaining isolation limits. |
 | 1d. First supervised issue | Use the local task file for the inbox and notifications. | 1c, explicit approval for Codex and checks | One local branch reaches human review with exact test evidence. No publication, automatic installation or worker restart. |
 
-**Milestone 2** turns the remaining roadmap into dependency-ordered GitHub issues after approval for external writes. **Milestone 3** uses supervised batches to implement those issues. **Milestone 4** adds versioned activation and rollback before unattended use. Keep the original audit below as the baseline for measuring progress.
+**Milestone 3** turns the remaining audit into dependency-ordered issues and supervised reliability batches. **Milestone 4** adds versioned activation and rollback before unattended use. The original audit below is the baseline for measuring progress.
 
 ## What works today
 
@@ -159,7 +185,7 @@ The clearest architectural split is between deciding what may happen next and re
 
 ### B4. Make local questions, handoffs and health durable in the dashboard
 
-**Supervised candidate for retry issue #2.** The local-only Inbox, clarification requeue and opt-in macOS alerts are proposed for independent review. Coordinator verification and human approval remain pending. The remaining health and integration work stays on the roadmap.
+**Pilot status.** Local issue 4 superseded the earlier retry candidates. The first inbox, clarification requeue and opt-in alerts are installed. Milestone 2 addresses usability and offline access. The remaining health and integration work stays on the roadmap.
 
 **First self-development product issue — A local inbox without Slack.** Make the private message history the source of truth for each profile. Record pickups, stage changes, test outcomes, findings, clarification requests, replies, blockers, stops, handoffs and batch summaries even with the dashboard closed. Group by issue across runs, with a separate run summary view. Import existing safe history from archived reports where possible. Show unread and needs-action counts independently. Marking a question read does not resolve it.
 
@@ -247,7 +273,7 @@ Persist messages through the runner's checkpoint path with stable event IDs. Pro
 
 ## Recommended sequence and release gates
 
-1. **Self-development first** — Complete milestone 1 above. Use the offline fixtures to prove changes before the first supervised issue. Keep activation and publication under separate human control.
+1. **Inbox 2.0 next** — Build on the installed milestone 1 pilot. Use the four linked issues and the supervised release criteria above. Keep activation and publication separate.
 2. **Local release gate** — Complete A1–A5 and B1–B5. Run two synthetic profiles through repeated interruption, pause, budget exhaustion, main advances, conflicts, clarification and recovery. Require zero unintended writes, zero cross-profile data exposure, zero duplicate commits or handoffs from recovery, bounded agent calls and a visible next action for every unresolved issue. Confirm Docker and UI behavior in disposable environments before an authorized supervised pilot.
 3. **Direct release gate** — Keep disabled for the current projects. Require the local gate, A6 for merging, B6 for enabled integrations and C3 where an App is mandatory. Exercise remote races and denied permissions with fakes first. Only after explicit authorization validate in a dedicated test repository and workspace. Require distinct evidence for publishing and merging.
 4. **Every change** — Add a focused regression, update operator documentation and run affected offline suites. Preserve existing workers and resumable evidence. Report observed results, unsupported cases and rollback steps before activating a release.

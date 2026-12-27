@@ -26,7 +26,9 @@ function isolated(t) {
 }
 function store(dir, report, archive = false) {
   const name = archive ? report.started.replaceAll(':', '-') + '.json' : 'latest.json';
-  writeFileSync(join(dir, name), JSON.stringify(report));
+  const path = join(dir, name);
+  writeFileSync(path, JSON.stringify(report));
+  return path;
 }
 const batch = (started = start) => ({
   started, binding: fingerprint, items: [], events: [], config: { slack: false },
@@ -137,6 +139,49 @@ for (const result of ['Local checks passed', 'Playwright failed']) {
     assert.deepEqual(outcomes().map((m) => m.unread), [true, true, false]);
   });
 }
+
+test('legacy pause before a test fix preserves the failed check receipt across restart', (t) => {
+  const dir = isolated(t);
+  const report = batch();
+  report.items.push({ ...item(), stage: 'local', round: 2, reviewRound: 1, testFix: 1 });
+  const result = 'Playwright failed';
+  const check = { number: 1, stage: 'local', round: 1, reviewRound: 1, testFix: 0, result };
+  report.events.push({ ...check, time: start, status: 'running' });
+  store(dir, report);
+  const outcomes = () => inbox(dir).messages.filter((message) => message.text === result);
+  const [original] = outcomes();
+  updateInbox('read', { ids: [original.id] }, dir);
+
+  const next = { ...check, round: 2, testFix: 1 };
+  report.events.push(
+    { ...next, time: '2026-01-10T10:01:00.000Z', status: 'paused' },
+    { ...next, time: '2026-01-10T10:02:00.000Z', status: 'running' },
+  );
+  store(dir, report);
+  const archive = store(dir, report, true);
+  const expected = [{ ...original, unread: false }];
+  const activity = () => {
+    const saved = JSON.parse(readFileSync(archive, 'utf8'));
+    return publicReport(saved).events.map((event) => event.result);
+  };
+  assert.deepEqual(outcomes(), expected);
+  assert.deepEqual(activity(), [result, undefined, undefined]);
+  store(dir, batch(later));
+  assert.deepEqual(outcomes(), expected);
+  assert.deepEqual(activity(), [result, undefined, undefined]);
+
+  report.events.push(
+    { ...next, stage: 'fix', result: undefined, time: '2026-01-10T10:03:00.000Z', status: 'running' },
+    { ...next, time: '2026-01-10T10:04:00.000Z', status: 'running' },
+  );
+  report.finished = later;
+  store(dir, report, true);
+  const [retry, ...previous] = outcomes();
+  assert.equal(retry.unread, true);
+  assert.notEqual(retry.id, original.id);
+  assert.deepEqual(previous, expected);
+  assert.deepEqual(activity(), [result, undefined, undefined, undefined, result]);
+});
 
 test('private history and Activity omit unsafe fields, check output and foreign handoffs', async (t) => {
   const dir = isolated(t);

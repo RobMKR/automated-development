@@ -177,16 +177,22 @@ export function localReport(report) {
 
 // Earlier runners copied ci onto each transition through a local pause.
 // Keep the first event's original index so its read receipt still applies.
-// A new round, stage or uninterrupted check is a separate invocation.
 function checkOutcome(events, index) {
   const event = events[index];
   if (!results.has(event.result)) return;
   const prior = events[index - 1];
-  if (event.stage === 'local' && prior?.stage === 'local' && event.number === prior.number &&
-      event.result === prior.result && event.round === prior.round &&
-      event.reviewRound === prior.reviewRound && event.testFix === prior.testFix &&
-      (['paused', 'stopped'].includes(event.status) || ['paused', 'stopped'].includes(prior.status)))
-    return;
+  if (event.stage !== 'local' || prior?.stage !== 'local' || event.number !== prior.number ||
+      event.result !== prior.result || event.reviewRound !== prior.reviewRound)
+    return event.result;
+
+  const interrupted = ['paused', 'stopped'].includes(event.status);
+  const sameAttempt = event.round === prior.round && event.testFix === prior.testFix;
+  if (sameAttempt && (interrupted || ['paused', 'stopped'].includes(prior.status))) return;
+  // A failed check advances both counters before the fix stage starts.
+  // A pause at that boundary still carries the previous execution's result.
+  if (interrupted && prior.status === 'running' && event.result !== 'Local checks passed' &&
+      Number.isSafeInteger(prior.round) && Number.isSafeInteger(prior.testFix) &&
+      event.round === prior.round + 1 && event.testFix === prior.testFix + 1) return;
   return event.result;
 }
 

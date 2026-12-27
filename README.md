@@ -94,7 +94,7 @@ Reports and locks live in a private per-target directory under `~/.automated-dev
 
 ### Private Inbox
 
-When importing older reports, Inbox and Activity collapse repeated copies of the same check outcome across pause and resume. The original result keeps its read receipt. A new check after an update or in a new round gets its own entry.
+When importing older reports, Inbox and Activity collapse repeated copies of the same check outcome across pause and resume. The original result keeps its read receipt even if the runner advanced the fix counters before pausing. A new check after a fix, an update or in a new round gets its own entry.
 
 Local delivery profiles without Slack have an **Inbox** on the loopback dashboard. Both GitHub-backed local queues and local issue files use the same view. **Issues** groups messages across batches. Search by title, number or displayed text. Opening a search result shows matching messages, even deep in a thread. Clear the search to see the full conversation. **Runs** shows batch outcomes separately. **Activity** and **Needs input** still show the latest run and current queue. Use **Mark read** for one entry or **Mark displayed read** for the visible page. The dashboard loads 200 entries at a time. Use **Load earlier history** to extend the search window. Unread and pending counts include earlier pages. Read receipts belong to the profile. A new arrival stays unread, and the question stays open until the queue changes.
 

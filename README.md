@@ -2,7 +2,135 @@
 
 Run a GitHub issue queue from a Mac. Astra checks the scope, Sol implements in a separate Git worktree, Docker runs the target project's npm scripts, and Astra reviews the result. The dashboard shows the current stage, recent actions, elapsed time, checks, review rounds and remaining weekly usage.
 
-## Quick start
+**Already have local profiles?** Follow [Install the reviewed inbox offline](#install-the-reviewed-inbox-offline) to add the inbox and test macOS alerts. For a new project, see [Quick start with GitHub](#quick-start-with-github).
+
+## Install the reviewed inbox offline
+
+Install the code **once** in the standalone automation checkout. Enable alerts **separately** for each profile. This walkthrough uses two existing profiles on one Mac.
+
+| Profile | Dashboard port | Expected notification title |
+| --- | --- | --- |
+| `api` | 47832 | Automation · Port 47832 |
+| `mobile` | 47833 | Automation · Port 47833 |
+
+These steps use local files and macOS only. Leave the dashboards closed. Local delivery still reads GitHub for GitHub-backed queues, and a dashboard can check Codex usage or resume interrupted work. Skip setup, verify, doctor and dashboard startup during this offline walkthrough.
+
+### 1. Check the existing installation
+
+Use Terminal with Node 24 and Git. Run the blocks in order in the same shell. Adjust the first path if you installed the tool elsewhere. Wait for all workers using this checkout to finish, then quit any dashboard servers with Control-C in their own terminals. Closing a browser tab alone leaves its server running.
+
+```sh
+cd "$HOME/www/automated-development"
+node --version
+git status --short
+node --input-type=module <<'NODE'
+import { existsSync } from 'node:fs';
+import { loadProfile, statePath } from './profile.mjs';
+for (const name of ['api', 'mobile', 'self']) {
+  const p = loadProfile(name);
+  const locked = existsSync(statePath(p) + '/runner.lock');
+  console.log(name, p.port, p.delivery, locked ? 'check runner lock' : 'no runner lock');
+  if (locked || p.delivery !== 'local' || p.merge || p.project || p.slack)
+    throw Error('Stop and inspect ' + name + ' before continuing');
+}
+NODE
+```
+
+Check that the ports match your profiles and that all three lines say `local` and `no runner lock`. Stop on any error. Inspect any lock before continuing. Never delete a lock to force an update. Keep the existing bootstrap edits, including untracked files. The approved patch builds on them.
+
+### 2. Verify and apply the approved patch
+
+This example uses the local self-development pilot at revision `561dd2e3f61441fc2f0c2fcd2c9c3ead9eb41cb2`. Its [review report](.profiles/self/inbox-pilot.md) and patch are private, Git-ignored files on the reviewing Mac. A fresh clone will lack them. If you already have `inbox.mjs` installed, skip the patch and continue at step 3. If the patch is missing, stop and locate the approved artifact.
+
+```sh
+patch_file=.profiles/self/inbox-561dd2e3f6.patch
+expected=198da32c5348b6c6a8c7ee85a85acffc9c55c6f819d45f0a6aff784d2de4a46f
+printf '%s  %s\n' "$expected" "$patch_file" | shasum -a 256 -c - &&
+  git apply --stat "$patch_file" &&
+  git apply --check --whitespace=error "$patch_file"
+```
+
+Expect `OK`, a summary of 15 files and no errors. This only previews the update. If a check fails, leave the checkout alone and compare it with the review report. When ready, run the following block to change the working files. It leaves both target repositories, the Git index and your profiles alone.
+
+```sh
+printf '%s  %s\n' "$expected" "$patch_file" | shasum -a 256 -c - &&
+  git apply --whitespace=error "$patch_file" &&
+  git apply --reverse --check "$patch_file" &&
+  node --check inbox.mjs &&
+  git status --short
+```
+
+The reverse check confirms the patch is present without undoing it. You should now see `inbox.mjs` and `inbox.test.mjs`. No dependency installation, commit, push or target checkout change is needed.
+
+### 3. Configure alerts without starting a dashboard
+
+Paste this function once in the same Terminal window. It uses the installed inbox code and selects exactly one profile per call. The function disappears when you close the shell. The on/off preference persists in that profile's private state directory.
+
+```sh
+automation_inbox_alerts() {
+  AUTOMATION_PROFILE="${1:?Supply a profile name}" node --input-type=module - "${2:-status}" <<'NODE'
+import { fixture, settings } from './settings.mjs';
+import { inbox, localInbox, localSave, updateInbox } from './inbox.mjs';
+const action = process.argv[2];
+if (fixture || !localInbox || settings.merge || settings.project)
+  throw Error('Expected a local profile without integrations');
+if (!['status', 'on', 'off', 'test'].includes(action))
+  throw Error('Choose status, on, off or test');
+if (action === 'on' || action === 'off')
+  updateInbox('alerts', { enabled: action === 'on' });
+const { alerts } = inbox();
+console.log(process.env.AUTOMATION_PROFILE, settings.port, alerts ? 'on' : 'off');
+if (action === 'test') {
+  if (!alerts || process.platform !== 'darwin') throw Error('Enable alerts on a Mac first');
+  const sample = { events: [] };
+  const save = localSave(sample, () => {});
+  sample.finished = new Date().toISOString();
+  save();
+  console.log('Requested one test banner. Check Notification Center.');
+}
+NODE
+}
+```
+
+First read the current settings. Then turn alerts on for each profile. Each call starts a fresh Node process, so the final two commands check that the preferences were saved.
+
+```sh
+automation_inbox_alerts api status
+automation_inbox_alerts mobile status
+automation_inbox_alerts api on
+automation_inbox_alerts mobile on
+automation_inbox_alerts api status
+automation_inbox_alerts mobile status
+```
+
+Expect `api 47832 on` and `mobile 47833 on`. The **Inbox → macOS alerts** checkbox uses the same preference when you later open a dashboard. Changing a profile's configuration can change its fingerprint, so recheck the setting after editing a profile.
+
+### 4. Confirm both macOS notifications
+
+Run one command at a time. Look for **Batch complete** under the matching port in the table above before testing the next profile.
+
+```sh
+automation_inbox_alerts api test
+automation_inbox_alerts mobile test
+```
+
+The test passes an in-memory completion through the runner's notification path with a no-op report writer. It sends a real local notification without creating a batch, adding inbox messages, marking anything read or launching an agent. Terminal confirms only the request. **Seeing each port in Notification Center confirms delivery.**
+
+If an alert is missing, check the profile's status, macOS **System Settings → Notifications** for the sender, and Focus. Allow notifications if macOS prompts you, then repeat just that profile's test. Native delivery is best effort. Real messages remain in Inbox even if macOS suppresses the banner.
+
+### Turn alerts off or undo the update
+
+To mute one profile, run `automation_inbox_alerts api off` or `automation_inbox_alerts mobile off`. This leaves its history intact. To remove the code too, turn off both preferences first, make sure the workers and servers are idle again, then run the following from the same checkout with `patch_file` and `expected` from step 2.
+
+```sh
+printf '%s  %s\n' "$expected" "$patch_file" | shasum -a 256 -c - &&
+  git apply --reverse --check "$patch_file" &&
+  git apply --reverse "$patch_file"
+```
+
+Stop if the reverse check fails. Review intervening edits before proceeding. Reversing the patch leaves the bootstrap, private reports and profile files in place.
+
+## Quick start with GitHub
 
 Use macOS, Node 24, npm, Git with a configured author, GitHub CLI signed in to github.com, a local Docker engine and a signed-in Codex installation with Sol and Astra available. The target must be a trusted npm project with a root package-lock.json, a writable GitHub origin and a main branch. Use a separate checkout for this tool.
 

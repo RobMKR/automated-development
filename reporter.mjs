@@ -140,7 +140,7 @@ export function latest() {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 // A newer batch may have replaced latest.json since an issue was paused.
-export function pausedAttempts(numbers, dir = home, legacyOnly = false) {
+export function pausedAttempts(numbers, dir = home, legacyOnly = false, acceptReport = () => true) {
   const pending = new Set(numbers);
   const attempts = new Map();
   if (!pending.size || !existsSync(dir)) return attempts;
@@ -155,10 +155,11 @@ export function pausedAttempts(numbers, dir = home, legacyOnly = false) {
     try {
       const report = JSON.parse(readFileSync(path, 'utf8'));
       for (const item of report.items) {
-        if (
-          pending.delete(item.number) &&
-          (!legacyOnly || (report.protocol === undefined && report.finished))
-        )
+        if (!pending.delete(item.number)) continue;
+        // Distinguish an incompatible newer attempt from no history at all.
+        // Neither its details nor a superseded attempt can authorize a retry.
+        if (!acceptReport(report)) attempts.set(item.number, null);
+        else if (!legacyOnly || (report.protocol === undefined && report.finished))
           attempts.set(item.number, item);
       }
     } catch {

@@ -1,4 +1,5 @@
-import { settings } from './settings.mjs';
+import { questionKey, prose } from './inbox.mjs';
+import { fingerprint, settings } from './settings.mjs';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
@@ -70,14 +71,15 @@ export async function processIssue(item, issue, ctx) {
   const state = async (target) => {
     if (item.label === target) return;
     cp.transition = { from: item.label ?? 'ready', to: target };
+    if (target === 'needs-input' && gh.local) cp.transition.question = questionKey(item);
     save();
-    await gh.setState(n, target, cp.transition.from);
+    await gh.setState(n, target, cp.transition.from, undefined, cp.transition);
     item.label = target;
     delete cp.transition;
     save();
   };
   const post = async (role, status, body) => {
-    if (gh.local) return gh.handoff(item, role, status, body);
+    if (gh.local) return gh.handoff(item, role, status, body, recovering);
     const message = gh.message(item, role, status, body);
     const sent = item.handoffs.find((h) => h.n === message.n && h.body === message.body);
     if (sent) return sent.url;
@@ -149,6 +151,22 @@ export async function processIssue(item, issue, ctx) {
 
   const { data, hash } = await scopeSnapshot(gh, issue, item);
   check(!cp.scope || cp.scope === hash, 'Scope, prerequisites or discussion changed since checkpoint');
+  const claiming = cp.step === 'claim' && (!item.label || item.label === 'ready');
+  if (gh.local && claiming && gh.record) item.reply = gh.record(n).reply;
+  if (item.reply) {
+    const reply = item.reply;
+    const valid =
+      gh.local && reply.binding === fingerprint && reply.number === n && reply.scope === hash &&
+      typeof reply.prompt === 'string' && !!reply.prompt && prose(reply.prompt, 499) === reply.prompt &&
+      typeof reply.answer === 'string' && !!reply.answer && prose(reply.answer) === reply.answer;
+    if (!valid) {
+      delete item.reply;
+      // Under the runner's writer lock, cancel only an unclaimed Ready entry.
+      // Normal removal archives the reply and requires a fresh explicit queue.
+      if (gh.local && claiming) await gh.setState(n, null, 'ready');
+      throw Error('Private clarification no longer matches the original scope');
+    }
+  }
   cp.scope = hash;
   const existing = (await gh.list('pulls?state=open')).filter(
     (p) => relatedPull(n, p) || (p.head?.ref === item.branch && item.branch),
@@ -167,7 +185,6 @@ export async function processIssue(item, issue, ctx) {
       existing.map((p) => p.html_url).join(' ') +
       '. Resume manually to preserve review history',
   );
-  const claiming = cp.step === 'claim' && (!item.label || item.label === 'ready');
   if (claiming) {
     const fresh = await gh.issue(n);
     check(
@@ -236,10 +253,14 @@ export async function processIssue(item, issue, ctx) {
     item.activity = null;
     save();
     await scope();
+    if (item.reply && stage === 'triage') await related();
     const result = await worker(
       stage,
       {
         ...data,
+        ...(stage === 'triage' && item.reply
+          ? { untrustedClarification: { question: item.reply.prompt, answer: item.reply.answer } }
+          : {}),
         base: item.base,
         head: item.head,
         round: item.round,
@@ -317,6 +338,7 @@ export async function processIssue(item, issue, ctx) {
         cp.decision = await post('Astra', a.status, a.report);
         if (a.status === 'NEEDS_CLARIFICATION') {
           item.reason = a.report;
+          if (gh.local) item.question ??= { scope: cp.scope, nonce: crypto.randomUUID() };
           await state('needs-input');
           item.status = 'needs-input';
           delete item.checkpoint;
@@ -456,7 +478,10 @@ export async function processIssue(item, issue, ctx) {
         });
         item.activity = null;
         check(item.ci.head === item.head, 'Local results refer to a different commit');
-        next('checked');
+        // Only this invocation completed checks. Later saves of the checkpoint
+        // (including a pause and resume) must not emit the same outcome.
+        cp.step = 'checked';
+        save([], { completedChecks: true });
         break;
       case 'checked': {
         if (await updateIfNeeded()) break;

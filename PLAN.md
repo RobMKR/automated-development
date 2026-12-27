@@ -159,6 +159,8 @@ The clearest architectural split is between deciding what may happen next and re
 
 ### B4. Make local questions, handoffs and health durable in the dashboard
 
+**Supervised candidate for retry issue #2.** The local-only Inbox, clarification requeue and opt-in macOS alerts are proposed for independent review. Coordinator verification and human approval remain pending. The remaining health and integration work stays on the roadmap.
+
 **First self-development product issue — A local inbox without Slack.** Make the private message history the source of truth for each profile. Record pickups, stage changes, test outcomes, findings, clarification requests, replies, blockers, stops, handoffs and batch summaries even with the dashboard closed. Group by issue across runs, with a separate run summary view. Import existing safe history from archived reports where possible. Show unread and needs-action counts independently. Marking a question read does not resolve it.
 
 Persist messages through the runner's checkpoint path with stable event IDs. Project updates to the dashboard and optional notification channels from that record. Keep replies local, tied to an exact question and issue scope. Support optional macOS alerts with generic text and per-profile controls. No new service, webhook, Slack installation or GitHub write is required for local messaging. Alerts are best effort. Missing notification permission must never lose the underlying message.

@@ -30,7 +30,7 @@ export class LocalQueue extends Github {
   project(i) {
     const labels = i.labels.filter((l) => !l.name.startsWith(prefix));
     try {
-      const record = JSON.parse(readFileSync(this.file(i.number), 'utf8'));
+      const record = this.record(i.number);
       check(
         ['ready', 'running', 'review', 'blocked', 'needs-input', 'reviewed', 'human-review'].includes(
           record.state,
@@ -56,7 +56,10 @@ export class LocalQueue extends Github {
   async queuedByOwner(n) {
     check(names(await this.issue(n)).includes(prefix + 'ready'), 'Missing local queue authorization');
   }
-  async setState(n, next, expected) {
+  record(n) {
+    return JSON.parse(readFileSync(this.file(n), 'utf8'));
+  }
+  async setState(n, next, expected, previous, transition = {}) {
     const current = await this.issue(n);
     const state = names(current)
       .find((l) => l.startsWith(prefix))
@@ -64,19 +67,45 @@ export class LocalQueue extends Github {
     check((state ?? null) === (expected ?? null), 'Local queue changed');
     const path = this.file(n);
     if (next) {
+      // Commit the private reply and the ready label with one rename.
+      const record = { state: next };
+      if (next === 'needs-input' && transition.question) record.question = transition.question;
+      if (transition.reply) {
+        check(
+          next === 'ready' && expected === 'needs-input' &&
+            this.record(n).question === transition.reply.question,
+          'Question changed',
+        );
+        await transition.verify(current);
+        const pending = this.record(n);
+        check(pending.state === expected && pending.question === transition.reply.question, 'Question changed');
+        record.reply = transition.reply;
+      }
       const temp = path + '.' + crypto.randomUUID();
-      writeFileSync(temp, JSON.stringify({ state: next }), { flag: 'wx', mode: 0o600 });
+      writeFileSync(temp, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
       renameSync(temp, path);
-    } else unlinkSync(path);
+    } else {
+      // Removing a ready issue cancels its authorization. Keep an accepted
+      // reply readable even if no subsequent claim checkpoint exists.
+      const { reply } = this.record(n);
+      if (reply && /^[a-f0-9]{64}$/.test(reply.question))
+        renameSync(path, join(this.dir, 'reply-' + reply.question + '.json'));
+      else unlinkSync(path);
+    }
     return this.project(current);
   }
-  async handoff(item, role, status, report) {
+  async handoff(item, role, status, report, recovering = false) {
+    const body = '[Automation][' + role + '][' + status + '] issue=' + item.number + '\n\n' + report;
+    // A transition checkpoint can already include its local handoff.
+    const last = item.handoffs.at(-1);
+    if (recovering && last?.local && last.head === item.head && last.body === body) return last.url;
     const ref = 'local-' + (item.handoffs.length + 1);
     item.handoffs.push({
       local: true,
+      time: new Date().toISOString(),
       n: item.number,
       url: ref,
-      body: '[Automation][' + role + '][' + status + '] issue=' + item.number + '\n\n' + report,
+      body,
       head: item.head,
     });
     return ref;

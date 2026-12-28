@@ -5,9 +5,12 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
 import { names, prefix, dependencies, priority, relatedPull } from './issue-selector.mjs';
 
+import { openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
+
 const maxTestFixes = 3;
 const record = (i) => ({
   number: i.number,
+  ...(i.continues !== undefined && { continues: i.continues }),
   title: i.title,
   body: i.body,
   state: i.state,
@@ -248,12 +251,25 @@ export async function processIssue(item, issue, ctx) {
     }
   }
   ctx.onVerified?.();
+  const guard = gh.localIssues ? openGuard(gh.dir, item, issue, config) : undefined;
+  const escalate = (reason) => {
+    cp.emitArchitecture = !guard.decision;
+    item.reason = stopReview(guard, reason, item);
+    next('architecture');
+  };
   const ask = async (stage, extra = {}) => {
     item.stage = stage;
     item.activity = null;
     save();
     await scope();
     if (item.reply && stage === 'triage') await related();
+    // Reserve the invocation in the checkpoint before starting any process.
+    if (guard) {
+      guard.calls++;
+      if (stage === 'fix' || (stage === 'implement' && guard.requests)) guard.fixes++;
+      save();
+    }
+    const started = Date.now();
     const result = await worker(
       stage,
       {
@@ -265,6 +281,7 @@ export async function processIssue(item, issue, ctx) {
         head: item.head,
         round: item.round,
         handoffs: item.handoffs,
+        ...(guard && stage === 'review' && { openBlockers: guard.open.map(({ key }) => key) }),
         ...extra,
         ...(recovering && ['implement', 'fix'].includes(stage)
           ? { resume: 'Inspect and continue partial edits in this worktree. Preserve unrelated work.' }
@@ -272,6 +289,7 @@ export async function processIssue(item, issue, ctx) {
       },
       item.path,
     );
+    if (guard) guard.workerMs += Math.max(0, Date.now() - started);
     item.activity = null;
     await scope();
     if (result.status === 'BLOCKED') {
@@ -282,7 +300,10 @@ export async function processIssue(item, issue, ctx) {
     return result;
   };
   const stores = async (stage, step, extra) => {
-    cp.result = await ask(stage, extra);
+    const result = await ask(stage, extra);
+    // Validate worker-supplied evidence before writing it into a checkpoint.
+    if (guard && stage === 'review') reviewFindings(result);
+    cp.result = result;
     next(step);
   };
   const updateIfNeeded = async () => {
@@ -324,7 +345,21 @@ export async function processIssue(item, issue, ctx) {
     // Keep the GitHub handoff and its associated state transition together.
     if (['triage', 'code', 'local', 'checked', 'review', 'merge', 'update', 'recheck'].includes(cp.step))
       boundary();
+    if (guard && cp.step !== 'architecture') {
+      const reason = stopReason(guard, cp.step);
+      if (reason) escalate(reason);
+    }
     switch (cp.step) {
+      case 'architecture': {
+        check(guard?.decision && guard.stop, 'Missing review stop');
+        item.reason = stopReview(guard, guard.stop, item);
+        if (cp.emitArchitecture) await post('Coordinator', 'BLOCKED', item.reason);
+        await state('blocked');
+        item.status = 'blocked';
+        delete item.checkpoint;
+        save();
+        return;
+      }
       case 'claim':
         await state('running');
         if (!item.path) await workspace.create(item);
@@ -346,6 +381,7 @@ export async function processIssue(item, issue, ctx) {
           return;
         }
         check(a.status === 'READY', 'No Astra readiness verdict');
+        if (guard) guard.scopes.push({ number: n, scope: cp.scope, base: item.base, acceptance: a.report });
         await post(
           'Sol',
           'STARTED',
@@ -436,6 +472,10 @@ export async function processIssue(item, issue, ctx) {
         break;
       }
       case 'update':
+        if (guard) {
+          guard.updates++;
+          save();
+        }
         cp.paths = await workspace.updateMain(item, save);
         delete cp.push;
         item.round++;
@@ -478,6 +518,10 @@ export async function processIssue(item, issue, ctx) {
         });
         item.activity = null;
         check(item.ci.head === item.head, 'Local results refer to a different commit');
+        if (guard) {
+          const { head, steps = [], failed } = item.ci;
+          guard.tested = { head, steps, ...(failed && { failed }) };
+        }
         // Only this invocation completed checks. Later saves of the checkpoint
         // (including a pause and resume) must not emit the same outcome.
         cp.step = 'checked';
@@ -495,6 +539,11 @@ export async function processIssue(item, issue, ctx) {
           'Incomplete local verification',
         );
         const failure = 'Local `npm run ' + item.ci.failed + '` failed on `' + item.head + '`. ';
+        const limit = guard && stopReason(guard, 'code');
+        if (guard && (item.testFix >= maxTestFixes || limit)) {
+          escalate(limit ?? 'Test fix limit reached');
+          break;
+        }
         if (item.testFix >= maxTestFixes) {
           item.reason =
             failure + 'Sol exhausted all three test fixes. Inspect the local report before resuming.';
@@ -524,12 +573,17 @@ export async function processIssue(item, issue, ctx) {
       case 'review':
         check(passedLocally(item), 'Missing passing local tests');
         if (await updateIfNeeded()) break;
+        delete cp.reviewRecorded;
         await stores('review', 'verdict', { paths: cp.paths, ci: item.ci, sol: cp.sol });
         break;
       case 'verdict': {
-        if (await updateIfNeeded()) break;
         const review = cp.result;
+        // Count requests against the revision Astra actually inspected even
+        // when main advanced during review. Never accept stale approval.
+        const countBeforeUpdate = guard && review.status === 'REQUEST_CHANGES';
+        if (!countBeforeUpdate && await updateIfNeeded()) break;
         check(passedLocally(item), 'Missing passing local tests');
+        const findings = guard && reviewFindings(review);
         cp.previous = await post(
           'Astra',
           review.status,
@@ -540,10 +594,20 @@ export async function processIssue(item, issue, ctx) {
             '.\n\n' +
             review.report,
         );
+        if (guard && !cp.reviewRecorded) {
+          recordReview(guard, item, review, findings);
+          cp.reviewRecorded = true;
+          const reason = stopReason(guard, countBeforeUpdate ? 'code' : 'verdict');
+          if (reason) {
+            escalate(reason);
+            break;
+          }
+        }
         if (review.status === 'REQUEST_CHANGES') {
-          check(item.reviewRound < config.maxRounds, 'Review round limit reached');
+          if (!guard) check(item.reviewRound < config.maxRounds, 'Review round limit reached');
           item.reviewRound++;
           item.testFix = 0;
+          if (countBeforeUpdate && await updateIfNeeded()) break;
           item.round++;
           next('code');
           break;

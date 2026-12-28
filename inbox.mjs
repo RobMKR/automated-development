@@ -31,7 +31,8 @@ const stages = new Map([
 const results = new Set([
   'Local checks passed', 'Issue documentation failed', 'Playwright failed', 'Project checks failed',
 ]);
-const stops = new Set(['Queue exhausted', 'Issue limit reached', 'Stopped after issue', 'Stop requested']);
+export const architectureReview = 'Architecture review required';
+const stops = new Set([architectureReview, 'Queue exhausted', 'Issue limit reached', 'Stopped after issue', 'Stop requested']);
 export const stopLabel = (reason) => stops.has(reason) ? reason : 'Run stopped';
 export const safeHead = (s) => typeof s === 'string' && /^[a-f0-9]{40}$/.test(s) ? s : undefined;
 export const safeBranch = (item) =>
@@ -66,6 +67,8 @@ export function handoffView(item, h) {
   // Only the standalone first question is displayable. The queue key below
   // still commits to every byte of the original handoff, including the tail.
   let summary;
+  if (kind === 'BLOCKED' && match[1] === 'Coordinator' && item.reviewGuard?.decision)
+    return { kind, text: architectureReview };
   if (kind === 'NEEDS_CLARIFICATION') {
     const first = detail.split(/\r?\n/, 1)[0].replace(/^ +| +$/g, '');
     if (first.endsWith('?') && /\p{L}/u.test(first)) summary = prose(first, 499);
@@ -84,6 +87,7 @@ export function questionKey(item) {
   return digest(fingerprint, item.number, item.question, h);
 }
 
+export { read as readPrivateRecord };
 function read(path) {
   const stat = lstatSync(path);
   check(stat.isFile() && stat.size <= 32 * 1024 * 1024, 'Invalid private record');
@@ -496,7 +500,7 @@ export function publicReport(report) {
         branch: safeBranch(item), head: safeHead(item.head),
         status: statusName(item.status), stage: stageName(item.stage), round: numeric(item.round),
         reason: item.status === 'needs-input' ? last?.text :
-          item.status === 'blocked' ? 'Work blocked' :
+          item.status === 'blocked' ? (item.reviewGuard?.decision ? architectureReview : 'Work blocked') :
           item.status === 'human-review' ? 'Human review required before installation.' : undefined,
         activity: activityLabel(item.activity), lastActivity: date(item.lastActivity),
         reports: reports.map(({ text }) => ({ title: text })),

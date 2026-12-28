@@ -178,6 +178,16 @@ Start the bound dashboard manually with `npm start -- --profile self`. Recovery 
 
 Passing checks and Astra review leave **Human review required** on a local branch. Inspect the exact diff, check evidence and any changes to authorization, verification and isolation before deciding whether to accept it. There is no automatic installation, merge, push, Slack or Project sync. Leave the coordinator unchanged to decline a candidate. Retain the worktree for inspection and never replace files beneath active workers.
 
+### Review limits for local issue files
+
+The coordinator tracks one budget per change in the profile’s private run reports. Requeueing the same number or resuming a checkpoint keeps that budget. When an authorized issue replaces an earlier guarded issue, add `"continues": 7` to its JSON, using the earlier issue number. This links review history only. It grants no permission to queue work or reuse an approval. Keep the reports and issue numbers intact. A missing guarded predecessor blocks the attempt. Unlinked new numbers are independent, even with identical titles.
+
+- Astra records the acceptance criterion, failing scenario and reproduction evidence for each release blocker. If the same blocker survives two attempted fixes or Astra requests changes three times, the batch stops. A lower `--rounds` value takes precedence across the entire change.
+- Sol has four fixes in total, including fixes for failed tests and repeat implementations after a change request. The existing limit of three test fixes per round still applies. A change also allows at most two updates from main and twelve worker calls, including triage and rechecks. A call reserved before an interruption counts even if the worker never finishes. Time, battery and usage limits still apply.
+- **Architecture review required** ends the batch and disables requeue for the blocked issue. Inspect `items[].reviewGuard` in the private report for the scope, revisions, open examples, resolved findings, last checks, time and next action. Elapsed time includes pauses. Worker time counts returned calls. The dashboard shows the stop without exposing private evidence.
+
+There is no automatic reset. Before starting a redesigned change, record the design decision, revised scope and new budget, then obtain explicit authorization. A linked replacement stays blocked. A new candidate still needs independent review of the exact tested commit and separate human approval for installation. Earlier in-flight checkpoints without a budget require manual assessment.
+
 ## Delivery modes
 
 | Setup options | What happens when you start work |

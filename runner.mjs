@@ -1,4 +1,4 @@
-import { localInbox, localSave } from './inbox.mjs';
+import { architectureReview, localInbox, localSave } from './inbox.mjs';
 import { client } from './local-queue.mjs';
 import { settings, fingerprint } from './settings.mjs';
 import { spawn } from 'node:child_process';
@@ -65,6 +65,9 @@ export async function work(
   save,
   { processTask = processIssue, read = commands.read } = {},
 ) {
+  // Recovery can land just after the final blocked checkpoint was saved.
+  if (gh.localIssues && !unfinished(report) && report.items.some((item) => item.reviewGuard?.decision))
+    return architectureReview;
   const models = selectModels(await usage.models());
   report.models = models;
   const budget = monitor(usage, config, control, report, save);
@@ -190,6 +193,7 @@ export async function work(
       }
       report.recoveryInProgress = false;
       save();
+      if (gh.localIssues && item.reviewGuard?.decision) return architectureReview;
       if (boundary(true)) return 'Stopped after issue';
     }
     return 'Issue limit reached';

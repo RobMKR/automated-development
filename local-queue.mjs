@@ -139,7 +139,10 @@ export class FileQueue extends LocalQueue {
           /^[1-9]\d{0,7}\.json$/.test(file) && stat.isFile() && stat.size <= 64000,
           'Expected a local issue named NUMBER.json',
         );
-        const { title, body } = JSON.parse(readFileSync(path, 'utf8'));
+        const { title, body, continues } = JSON.parse(readFileSync(path, 'utf8'));
+        const number = parseInt(file, 10);
+        check(continues === undefined || (Number.isSafeInteger(continues) && continues > 0 && continues < number),
+          'Expected continues to identify an earlier local issue');
         check(
           typeof title === 'string' &&
             title.trim() &&
@@ -149,7 +152,8 @@ export class FileQueue extends LocalQueue {
           'Expected local issue title and body',
         );
         return this.project({
-          number: parseInt(file, 10),
+          number,
+          ...(continues !== undefined && { continues }),
           title,
           body,
           labels: [],

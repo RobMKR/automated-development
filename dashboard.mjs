@@ -1,7 +1,7 @@
 import { settings, owner, name, fingerprint } from './settings.mjs';
 import { scopeSnapshot } from './workflow.mjs';
 import {
-  localInbox, localReport, inbox, historyReader, inboxPage, updateInbox, questionKey, prose, publicLabel, publicReport, publicIssues, handoffView,
+  architectureReview, localInbox, localReport, inbox, historyReader, inboxPage, updateInbox, questionKey, prose, publicLabel, publicReport, publicIssues, handoffView,
 } from './inbox.mjs';
 import { claimWriter } from './reporter.mjs';
 import { client } from './local-queue.mjs';
@@ -126,6 +126,8 @@ const paused = (state) => state === 'needs-input' || state === 'blocked';
 
 function queueInfo(i, byNumber, attempt, pulls) {
   const state = statusOf(i);
+  if (state === 'blocked' && attempt?.reviewGuard?.decision)
+    return { reason: architectureReview, canRequeue: false };
   if (state === 'review' && stoppedReview(attempt, i.number)) {
     return {
       pr: attempt.pr,

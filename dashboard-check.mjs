@@ -818,6 +818,20 @@ try {
   await reload();
   assert.ok(await focused(page.locator('#answer')));
   assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  await page.click('#log');
+  await reload();
+  await page.click('#inbox');
+  await page.waitForSelector('#answer:visible');
+  assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  // A new question for the same issue must never inherit this reply.
+  state.inbox.messages[state.inbox.messages.length - 1] = {
+    ...boundary, id: '9'.repeat(64), question: 'e'.repeat(64), text: 'Replacement question?',
+  };
+  state.inbox.version = 'different-question';
+  await reload();
+  await page.waitForSelector('#answer:visible');
+  assert.equal(await page.textContent('#question'), 'Replacement question?');
+  assert.equal(await page.inputValue('#answer'), '');
   await page.click('#backMail');
   // Other updates keep this issue on page one, but only entry 200 matches.
   const match = { ...boundary, unread: true };

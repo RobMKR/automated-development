@@ -170,6 +170,10 @@ async function action(path, body = {}) {
   try {
     await api(path, body);
     if (path === 'alerts' && data.inbox) data.inbox.alerts = body.enabled;
+    if (path === 'answer') {
+      replyDrafts.delete(body.question);
+      if ($('reply').dataset.key === body.question) $('answer').value = '';
+    }
     if (path === 'start' || path === 'resume' || path === 'resume-issue') switchTab('log');
   } catch (err) {
     alertUser(err.message);
@@ -905,6 +909,20 @@ function openThread(number) {
   renderInbox(false);
   $(number ? 'threadTitle' : 'mailSearch').focus();
 }
+// A partial page cannot tell us that an older question has been answered.
+// Keep drafts in this tab only and restore them only for the verified key.
+const replyDrafts = new Map();
+$('answer').oninput = () => {
+  const { key, messageId } = $('reply').dataset;
+  if (!key) return;
+  const text = $('answer').value;
+  for (const [prior, draft] of replyDrafts)
+    if (draft.number === thread && prior !== key) replyDrafts.delete(prior);
+  if (text) replyDrafts.set(key, { text, messageId, number: thread });
+  else replyDrafts.delete(key);
+};
+const currentDraft = () => !batches && thread &&
+  [...replyDrafts.values()].find((draft) => draft.number === thread);
 let extraHistory = 0;
 $('moreHistory').onclick = () => {
   extraHistory++;
@@ -980,7 +998,9 @@ function renderInbox(keepPosition = true) {
     : (groups.get(thread) || []).filter(matches);
   $('backMail').hidden = batches;
   $('threadTitle').textContent = batches ? 'Run summaries' : history.length ? caption(history[0]) : 'Issue unavailable';
-  const openQuestion = keepPosition && $('reply').dataset.key;
+  const draft = currentDraft();
+  const openQuestion = keepPosition && ($('reply').dataset.key ||
+    (draft && history.find((m) => m.id === draft.messageId)?.question));
   const focusedId = keepPosition && document.activeElement?.dataset.messageId;
   if (focusedId || openQuestion) {
     const index = history.findIndex((m) => focusedId ? m.id === focusedId : m.question === openQuestion);
@@ -1023,7 +1043,10 @@ function renderInbox(keepPosition = true) {
   const question = displayed.find((m) => m.question) ||
     (openQuestion && history.find((m) => m.question === openQuestion));
   $('reply').hidden = !question;
-  if ($('reply').dataset.key !== question?.question) $('answer').value = '';
+  if ($('reply').dataset.key !== question?.question) {
+    const saved = replyDrafts.get(question?.question);
+    $('answer').value = saved && saved.number === thread ? saved.text : '';
+  }
   $('reply').dataset.key = question?.question || '';
   $('reply').dataset.messageId = question?.id || '';
   $('question').textContent = question?.text || '';
@@ -1313,10 +1336,12 @@ function switchTab(name) {
   tab = name;
   for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).setAttribute('aria-pressed', String(t === tab));
   list();
+  if (name === 'inbox' && data.inbox?.more && currentDraft() &&
+      missingInboxSelection(data.inbox.messages)) load();
 }
 function missingInboxSelection(messages) {
   const { messageId, mailKey } = document.activeElement.dataset;
-  const questionId = !$('conversation').hidden && $('reply').dataset.messageId;
+  const questionId = !$('conversation').hidden && ($('reply').dataset.messageId || currentDraft()?.messageId);
   const query = inboxQuery();
   return (messageId && !messages.some((m) => m.id === messageId)) ||
     (questionId && !messages.some((m) => m.id === questionId)) ||
@@ -1356,6 +1381,10 @@ export async function load() {
     const refreshPicker =
       $('picker').open &&
       JSON.stringify([data.issues, data.labels]) !== JSON.stringify([snapshot.issues, snapshot.labels]);
+    if (snapshot.inbox && !snapshot.inbox.more && replyDrafts.size) {
+      const pending = new Set(snapshot.inbox.messages.map((m) => m.question));
+      for (const key of replyDrafts.keys()) if (!pending.has(key)) replyDrafts.delete(key);
+    }
     data = snapshot;
     snapshotAt = Date.now();
     $('offline').hidden = true;

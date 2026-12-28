@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -187,4 +188,21 @@ test('a budget stop before recovery cannot start work', async () => {
     /reserve/,
   );
   assert.equal(unfinished(report).testFix, 2);
+});
+
+test('non-live runner commands reach preflight without a report or a live account', () => {
+  // Run the CLI entry point with fixture settings. Stop at the first service boundary.
+  const preload = `
+    import { Github } from '${new URL('./github.mjs', import.meta.url)}';
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    Github.prototype.preflight = async () => { throw Error('fixture preflight reached'); };
+  `;
+  for (const args of [['--doctor'], ['--init'], ['--plan'], ['--queue', '3'],
+    ['--queue-rebase', '3@' + 'a'.repeat(40)]]) {
+    const result = spawnSync(process.execPath, [
+      '--import', 'data:text/javascript,' + encodeURIComponent(preload), 'runner.mjs', ...args,
+    ], { cwd: import.meta.dirname, encoding: 'utf8', env: { NODE_TEST_CONTEXT: 'child-v8' } });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /fixture preflight reached/, args[0] + ' ' + result.stderr);
+  }
 });

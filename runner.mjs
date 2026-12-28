@@ -154,6 +154,7 @@ export async function work(
           gh,
           workspace,
           worker: invoke,
+          earlier: gh.localIssues ? report.items.slice(0, -1) : undefined,
           refresh,
           save,
           boundary,
@@ -329,7 +330,7 @@ async function main(config) {
     throw e;
   }
   const checkpoint = live && localInbox ? localSave(report, persist) : () => persist(report);
-  const save = reportSaver(report, checkpoint, (message, event, item) => {
+  const save = live && reportSaver(report, checkpoint, (message, event, item) => {
     info(message);
     threads?.enqueue(event, item);
   });

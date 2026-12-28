@@ -9,10 +9,10 @@ import { issueView, editQueue } from './dashboard.mjs';
 import { work, reportSaver } from './runner.mjs';
 import { processIssue } from './workflow.mjs';
 import { options } from './options.mjs';
-import { newLocalRun } from './message-ids.mjs';
+import { archiveName, newLocalRun } from './message-ids.mjs';
 import { persist } from './reporter.mjs';
-import { architectureReview, localSave, publicReport } from './inbox.mjs';
-import { limits, openGuard } from './review-guard.mjs';
+import { architectureReview, inbox, localSave, publicReport } from './inbox.mjs';
+import { blockerContext, indexReviewBudgets, limits, openGuard } from './review-guard.mjs';
 
 const finding = (scenario) => ({ criterion: 'receipts', scenario, evidence: 'Private reproduction ' + scenario });
 const blocks = (item) => item.handoffs.filter((h) => h.body.includes('[BLOCKED]'));
@@ -40,7 +40,7 @@ function fixture(t, reviews, checks = [], stable = false) {
     slack: false, autoMerge: false, delivery: 'local',
   };
   let revision = 0;
-  const calls = [], seen = [];
+  const calls = [], seen = [], implementations = [];
   const workspace = {
     create(item) {
       item.base = 'a'.repeat(40);
@@ -63,6 +63,7 @@ function fixture(t, reviews, checks = [], stable = false) {
   const load = () => JSON.parse(readFileSync(latest, 'utf8'));
   const worker = async (stage, data) => {
     calls.push(stage);
+    if (stage === 'implement' || stage === 'fix') implementations.push(data.untrustedBlockers);
     const report = 'Report ' + calls.length;
     if (stage === 'review') {
       seen.push(data.openBlockers);
@@ -96,7 +97,10 @@ function fixture(t, reviews, checks = [], stable = false) {
     });
     report.finished = new Date().toISOString();
     save();
-    if (!stable) writeFileSync(join(dir, report.started.replaceAll(':', '-') + '.json'), JSON.stringify(report));
+    if (!stable) {
+      writeFileSync(join(dir, report.started.replaceAll(':', '-') + '.json'), JSON.stringify(report));
+      indexReviewBudgets(dir, report);
+    }
     return report;
   }
   async function step(report, boundary) {
@@ -105,7 +109,7 @@ function fixture(t, reviews, checks = [], stable = false) {
       config, gh, workspace, worker, save: saver(report), refresh: async () => {}, boundary: () => boundary?.(item),
     });
   }
-  return { queue, run, calls, seen, gh, dir, fresh, config, workspace, step, load, saver };
+  return { queue, run, calls, seen, implementations, gh, dir, fresh, config, workspace, step, load, saver };
 }
 
 test('a ten-round local replay stops at three requests even with unrelated new findings', async (t) => {
@@ -233,6 +237,8 @@ test('a replacement inherits failed attempts and evidence even when it points to
   assert.equal(g.scopes.length, 2);
   assert.ok(g.decision.elapsedMs >= 0);
   assert.deepEqual(f.seen.at(-1), ['receipts/restore']);
+  const evidence = [{ key: 'receipts/restore', evidence: 'Private reproduction restore' }];
+  assert.deepEqual(f.implementations, [undefined, evidence, evidence]);
   await f.queue(3, 1);
   const [third] = (await f.run()).items;
   assert.deepEqual(third.reviewGuard.issues, [1, 2, 3]);
@@ -382,4 +388,139 @@ test('the existing weekly reserve and power checks can still stop the first disp
   await assert.rejects(f.run(f.fresh(), { ...usage, read: async () => 30 }), /reserve reached/);
   await assert.rejects(f.run(f.fresh(), { ...usage, power: async () => ({ battery: 1, onAC: false }) }), /Battery/);
   assert.equal(f.calls.length, 0);
+});
+
+test('a rejected predecessor cannot occupy the next one-issue batch', async (t) => {
+  const f = fixture(t, ['pass'], [], true);
+  await f.queue(2, 1);
+  const [refused] = (await f.run()).items;
+  assert.equal(refused.status, 'blocked');
+  assert.equal(f.gh.record(2).state, 'blocked');
+  assert.equal(f.calls.length, 0);
+  await f.queue(3);
+  const [next] = (await f.run()).items;
+  assert.equal(next.number, 3);
+  assert.equal(next.status, 'human-review');
+});
+
+test('blocker context only includes validated evidence and stable keys', () => {
+  const one = { key: 'receipts/restore', evidence: 'Repeat a restore.' };
+  assert.deepEqual(blockerContext({ open: [{ ...one, detail: 'unrelated' }] }), [one]);
+  for (const invalid of [{ key: 'receipts/restore/extra' }, { evidence: 'x'.repeat(501) },
+    { evidence: 'password=forbidden' }])
+    assert.throws(() => blockerContext({ open: [{ ...one, ...invalid }] }));
+});
+
+// The first issue leaves a partly spent budget. A linked replacement exhausts
+// it. A third issue pointing at the original must never regain that allowance.
+async function stoppedChain(t, tied = false) {
+  const f = fixture(t, ['restore', 'restore', 'pass'], [], true);
+  const publish = f.workspace.publish;
+  f.workspace.publish = (item) => {
+    if (item.round > 1) throw Error('interrupted fix');
+    return publish(item);
+  };
+  const first = f.fresh(), last = f.fresh();
+  if (tied) {
+    last.started = first.started;
+    first.runId = 'f0000000-0000-4000-b000-000000000000';
+    last.runId = 'a0000000-0000-4000-b000-000000000000';
+  }
+  await f.queue(1);
+  await f.run(first);
+  const ledger = join(f.dir, 'review-budgets.sqlite');
+  const prior = readFileSync(ledger);
+  await f.queue(2, 1);
+  await f.run(last);
+  assert.equal(last.items[0].reviewGuard.stop, 'Same blocker after two fixes');
+  assert.equal(last.items[0].reviewGuard.generation, 2);
+  const calls = f.calls.length;
+  async function retry() {
+    await f.queue(3, 1);
+    const [item] = (await f.run()).items;
+    assert.equal(f.calls.length, calls);
+    assert.equal(item.status, 'blocked');
+    assert.deepEqual(item.reviewGuard.decision, last.items[0].reviewGuard.decision);
+    assert.equal(item.reviewGuard.generation, 3);
+  }
+  return { f, first, last, ledger, prior, retry };
+}
+
+test('repair a finished checkpoint before rotating it after an interrupted archive write', async (t) => {
+  const { f, last, ledger, prior, retry } = await stoppedChain(t);
+  // Recreate the exact on-disk state after latest was renamed, before either
+  // the dated file or the budget transaction could be committed.
+  const archive = join(f.dir, archiveName(last));
+  const expected = readFileSync(join(f.dir, 'latest.json'), 'utf8');
+  rmSync(archive);
+  writeFileSync(ledger, prior);
+  const before = inbox(f.dir).messages.filter((m) => m.number === 2);
+  assert.ok(before.length);
+  await retry();
+  assert.equal(readFileSync(archive, 'utf8'), expected);
+  assert.deepEqual(inbox(f.dir).messages.filter((m) => m.number === 2), before);
+});
+
+test('an inconsistent dated copy cannot replace the only finished checkpoint', async (t) => {
+  const { f, last } = await stoppedChain(t);
+  const before = f.load();
+  writeFileSync(join(f.dir, archiveName(last)), '{}');
+  assert.throws(() => f.saver(f.fresh())(), /Conflicting run archive/);
+  assert.deepEqual(f.load(), before);
+});
+
+for (const rebuild of [false, true]) {
+  test('equal timestamps and reversed UUID order keep the latest stop, rebuild=' + rebuild, async (t) => {
+    const { f, first, last, ledger, retry } = await stoppedChain(t, true);
+    assert.ok(archiveName(first) > archiveName(last));
+    persist(f.fresh(), f.dir);
+    if (rebuild) rmSync(ledger);
+    await retry();
+  });
+}
+
+test('an unrelated damaged archive cannot block a fresh issue or reset an established budget', async (t) => {
+  const f = fixture(t, ['restore', 'pass'], [], true);
+  writeFileSync(join(f.dir, '2020-01-01T00-00-00.000Z.json'), '{');
+  f.config.maxRounds = 1;
+  await f.queue(1);
+  const original = await f.run();
+  assert.equal(original.stop, architectureReview);
+  persist(f.fresh(), f.dir);
+  writeFileSync(join(f.dir, archiveName(original)), 'damaged');
+  await f.queue(2, 1);
+  assert.equal((await f.run()).stop, architectureReview);
+  assert.equal(f.calls.length, 3);
+  await f.queue(3);
+  assert.equal((await f.run()).items[0].status, 'human-review');
+});
+
+test('a linked issue inherits its predecessor before the batch is archived', async (t) => {
+  const f = fixture(t, ['restore', 'restore'], [], true);
+  f.config.maxIssues = 2;
+  const publish = f.workspace.publish;
+  f.workspace.publish = (item) => {
+    if (item.round > 1) throw Error('interrupted fix');
+    return publish(item);
+  };
+  await f.queue(1);
+  await f.queue(2, 1);
+  const [first, second] = (await f.run()).items;
+  assert.equal(first.number, 1);
+  assert.equal(second.reviewGuard.changeId, first.reviewGuard.changeId);
+  assert.equal(second.reviewGuard.stop, 'Same blocker after two fixes');
+});
+
+test('an invalid imported budget blocks only its own lineage', async (t) => {
+  const f = fixture(t, ['pass'], [], true);
+  const report = f.fresh();
+  report.finished = report.started;
+  report.items.push({ number: 1, reviewGuard: { issues: [1], calls: -1 } });
+  writeFileSync(join(f.dir, archiveName(report)), JSON.stringify(report));
+  await f.queue(2, 1);
+  const [refused] = (await f.run()).items;
+  assert.match(refused.reason, /inconsistent review history/);
+  assert.equal(f.calls.length, 0);
+  await f.queue(3);
+  assert.equal((await f.run()).items[0].status, 'human-review');
 });

@@ -34,15 +34,16 @@ export function checkpointMessages(report, event) {
       status: event.status, attemptId: event.attemptId };
   }
   const previous = report.lastInterruption;
-  const sameSession = previous && previous.session === report.session;
+  // An earlier block in this batch cannot stand in for a later failure.
+  const sameInterruption = previous && previous.session === report.session &&
+    previous.attemptId === item?.attemptId && previous.messageId === report.events?.at(-1)?.messageId;
   const alerts = [];
   if (event?.status === 'needs-input') alerts.push('Clarification requested');
   if (['stopped', 'blocked'].includes(event?.status)) alerts.push('Work stopped');
   if (report.suspended) {
     const interruptions = report.interruptions ??= [];
     if (!interruptions.some((record) => record.session === report.session)) {
-      const linked = sameSession && previous.status === report.suspended &&
-        previous.attemptId === item?.attemptId;
+      const linked = sameInterruption && previous.status === report.suspended;
       interruptions.push({
         session: report.session, mode: report.suspended,
         time: new Date(report.suspendedAt).toISOString(),
@@ -54,7 +55,8 @@ export function checkpointMessages(report, event) {
   }
   if (report.finished && !report.summaryId) {
     report.summaryId = randomUUID();
-    if (!(report.failedRun && sameSession)) alerts.push(report.failedRun ? 'Run stopped' : 'Batch complete');
+    if (!(report.failedRun && sameInterruption && previous.status === 'stopped'))
+      alerts.push(report.failedRun ? 'Run stopped' : 'Batch complete');
   }
   return alerts;
 }

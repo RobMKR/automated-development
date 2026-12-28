@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
 import { names, prefix, dependencies, priority, relatedPull } from './issue-selector.mjs';
 
-import { openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
+import { blockerContext, openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
 
 const maxTestFixes = 3;
 const record = (i) => ({
@@ -251,7 +251,29 @@ export async function processIssue(item, issue, ctx) {
     }
   }
   ctx.onVerified?.();
-  const guard = gh.localIssues ? openGuard(gh.dir, item, issue, config) : undefined;
+  let guard;
+  if (gh.localIssues) {
+    if (cp.step !== 'guard-rejected') {
+      try {
+        guard = openGuard(gh.dir, item, issue, config, ctx.earlier);
+      } catch (error) {
+        if (!claiming) throw error;
+        // Persist the refusal before changing the verified ready label.
+        // Recovery must finish this transition without retrying admission.
+        cp.refusal = error.message;
+        next('guard-rejected');
+      }
+    }
+    if (cp.step === 'guard-rejected') {
+      item.reason = cp.refusal;
+      await post('Coordinator', 'BLOCKED', 'Inspect local review history before retrying.');
+      await state('blocked');
+      item.status = 'blocked';
+      delete item.checkpoint;
+      save();
+      return;
+    }
+  }
   const escalate = (reason) => {
     cp.emitArchitecture = !guard.decision;
     item.reason = stopReview(guard, reason, item);
@@ -263,6 +285,8 @@ export async function processIssue(item, issue, ctx) {
     save([], { beginExecution: true });
     await scope();
     if (item.reply && stage === 'triage') await related();
+    const inherited = guard?.open.length && ['implement', 'fix'].includes(stage)
+      ? blockerContext(guard) : undefined;
     // Reserve the invocation in the checkpoint before starting any process.
     if (guard) {
       guard.calls++;
@@ -282,6 +306,7 @@ export async function processIssue(item, issue, ctx) {
         round: item.round,
         handoffs: item.handoffs,
         ...(guard && stage === 'review' && { openBlockers: guard.open.map(({ key }) => key) }),
+        ...(inherited && { untrustedBlockers: inherited }),
         ...extra,
         ...(recovering && ['implement', 'fix'].includes(stage)
           ? { resume: 'Inspect and continue partial edits in this worktree. Preserve unrelated work.' }

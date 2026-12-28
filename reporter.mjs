@@ -1,7 +1,10 @@
+import { indexReviewBudgets } from './review-guard.mjs';
 import { archiveName, archivePattern } from './message-ids.mjs';
 import { settings, stateDir } from './settings.mjs';
 import {
   readdirSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   writeFileSync,
   renameSync,
@@ -126,19 +129,43 @@ export function acquire(control, current = () => undefined) {
     }
   };
 }
+// Publish complete archives without ever overwriting a different snapshot.
+// Both this path and recovery run under the existing exclusive writer lock.
+function archiveFinished(dir, report, snapshot) {
+  const archive = join(dir, archiveName(report));
+  if (!existsSync(archive)) {
+    const temp = archive + '.' + crypto.randomUUID();
+    try {
+      writeFileSync(temp, snapshot, { flag: 'wx', mode: 0o600, flush: true });
+      linkSync(temp, archive);
+    } finally {
+      if (existsSync(temp)) unlinkSync(temp);
+    }
+  } else {
+    check(lstatSync(archive).isFile() && readFileSync(archive, 'utf8') === snapshot,
+      'Conflicting run archive. Inspect the finished checkpoint before continuing.');
+  }
+  indexReviewBudgets(dir, report);
+}
+
+const initialized = new WeakMap();
 export function persist(report, dir = home) {
   const target = join(dir, 'latest.json');
+  // A crash can leave a finished checkpoint as the only copy. Repair it
+  // before the first write of a new session, even if the budget index failed.
+  if (initialized.get(report) !== target) {
+    if (existsSync(target)) {
+      const snapshot = readFileSync(target, 'utf8');
+      const prior = JSON.parse(snapshot);
+      if (prior.finished) archiveFinished(dir, prior, snapshot);
+    }
+    initialized.set(report, target);
+  }
   const temp = target + '.' + process.pid;
   const snapshot = JSON.stringify(report, null, 2) + '\n';
-  writeFileSync(temp, snapshot, { mode: 0o600 });
+  writeFileSync(temp, snapshot, { mode: 0o600, flush: !!report.finished });
   renameSync(temp, target);
-  if (!report.finished) return;
-  const archive = join(dir, archiveName(report));
-  try {
-    writeFileSync(archive, snapshot, { flag: 'wx', mode: 0o600 });
-  } catch (error) {
-    if (error.code !== 'EEXIST' || !report.runId || readFileSync(archive, 'utf8') !== snapshot) throw error;
-  }
+  if (report.finished) archiveFinished(dir, report, snapshot);
 }
 export function latest() {
   return JSON.parse(readFileSync(file, 'utf8'));

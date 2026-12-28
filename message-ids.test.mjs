@@ -314,3 +314,23 @@ test('denied delivery and a repeated event do not consume a later alert', (t) =>
   assert.deepEqual(sent, ['Work stopped', 'Work stopped']);
   assert.equal(inbox(dir).messages.filter((m) => m.text === 'Work stopped').length, 2);
 });
+
+test('a blocked issue does not suppress a subsequent batch failure', (t) => {
+  const dir = directory(t);
+  updateInbox('alerts', { enabled: true }, dir);
+  const report = run();
+  const sent = [];
+  const save = saver(dir, report, (text) => sent.push(text));
+  report.items.push({ ...issue(), status: 'blocked' });
+  save();
+  report.items.push({ ...issue(), number: 8 });
+  save();
+  report.items[1].status = 'human-review';
+  save();
+  report.failedRun = true;
+  report.finished = time;
+  save();
+  save();
+  saver(dir, load(dir), (text) => sent.push(text))();
+  assert.deepEqual(sent, ['Work stopped', 'Run stopped']);
+});

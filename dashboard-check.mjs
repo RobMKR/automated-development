@@ -4,7 +4,10 @@ import { serverFor, startArgs } from './dashboard.mjs';
 import { publicReport } from './inbox.mjs';
 import { fingerprint } from './settings.mjs';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { offlineDashboard } from './offline.mjs';
+import { existsSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 const port = 47192;
 const app = 'http://127.0.0.1:' + port;
 const state = {
@@ -59,6 +62,7 @@ const fixture = serverFor(
         } };
       }
       if (op === 'read') {
+        assert.equal(d.version, state.inbox.version);
         if (['over-page', 'filtered-arrival'].includes(state.inbox.version)) {
           assert.deepEqual(d.ids, [state.inbox.messages[200].id]);
           state.inbox.version = 'boundary-read';
@@ -730,12 +734,12 @@ try {
   state.live = false;
   state.control = { mode: 'idle' };
   const example = {
-    id: '1'.repeat(64), time: '2026-01-01T00:00:00.000Z', title: 'Sample case',
+    id: '1'.repeat(64), time: '2026-01-01T00:00:00Z', title: 'Sample case',
     number: 321, text: 'Which default should we use?', action: true, unread: true,
     question: 'a'.repeat(64),
   };
   state.inbox = {
-    alerts: false,
+    alerts: false, version: 'sample-messages',
     messages: [example, {
       id: '2'.repeat(64), text: 'Queue exhausted', time: example.time, unread: true,
     }],
@@ -844,11 +848,13 @@ try {
   assert.match(await page.textContent('#question'), /Which default/);
   await page.fill('#answer', 'Keep the existing default.');
   state.inbox.messages.push({
-    id: '3'.repeat(64), time: example.time, number: 321, title: example.title,
-    text: '<img src=x onerror=alert(1)>', unread: true,
+    id: '3'.repeat(64), time: '2026-01-01T00:00:00.500Z', number: 321, title: example.title,
+    text: 'New default <img src=x onerror=alert(1)>', unread: true,
   });
   await reload();
   assert.equal(await page.inputValue('#answer'), 'Keep the existing default.');
+  assert.deepEqual(await page.locator('#messages article time').evaluateAll((times) => times.map((time) => time.dateTime)),
+    [example.time, state.inbox.messages[2].time]);
   assert.equal(await page.locator('#messages img').count(), 0);
   await page.locator('#messages article button').first().click();
   await page.waitForFunction(() => document.querySelector('#unread').textContent === '2');
@@ -904,6 +910,289 @@ try {
   assert.equal(await page.locator('#messages article').count(), 1);
   assert.ok(state.inbox.messages[1].unread);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  // Real offline history, fixed checkpoints and a thread beyond the first cursor.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'offline-browser-')));
+  const offline = serverFor(offlineDashboard(dir), 0);
+  const connectedCalls = [];
+  const replacement = serverFor({
+    status() {
+      connectedCalls.push('queue and account');
+      return {};
+    },
+    action(op) {
+      connectedCalls.push(op);
+    },
+  }, 0);
+  try {
+    offline.listen(0, '127.0.0.1');
+    await once(offline, 'listening');
+    const origin = 'http://127.0.0.1:' + offline.address().port;
+    const viewer = await browser.newPage({ reducedMotion: 'reduce', viewport: { width: 390, height: 844 } });
+    viewer.on('pageerror', (err) => errors.push(err.message));
+    const routes = [];
+    await viewer.route('**/*', (route) => {
+      const url = route.request().url();
+      routes.push(url);
+      return url.startsWith(origin + '/') ? route.continue() : route.abort();
+    });
+    viewer.setDefaultTimeout(10000);
+    await viewer.goto(origin);
+    await viewer.waitForSelector('#viewer');
+    await viewer.waitForFunction(() => document.querySelector('#mailStatus').textContent.startsWith('0 unread'));
+    for (const id of ['start', 'refresh', 'queue', 'add', 'reply', 'resume', 'stop', 'settings']) {
+      assert.equal(await viewer.locator('#' + id).count(), 1);
+      assert.ok(await viewer.isHidden('#' + id));
+    }
+    const started = '2026-01-01T00:00:00.000Z';
+    const report = {
+      binding: fingerprint, started, finished: '2026-01-01T01:12:00.000Z',
+      stop: 'Queue exhausted',
+      items: [
+        { number: 1, title: 'Sample index', status: 'reviewed' },
+        { number: 2, status: 'blocked', reason: '/tmp/private.log', handoffs: [{
+          local: true, n: 2, head: 'a'.repeat(40), time: '2026-01-01T00:05:00.000Z',
+          body: '[Automation][Sol][IMPLEMENTED] issue=2\n\nPrivate details\n\n/tmp/private.log',
+        }] },
+        { number: 3, status: 'needs-input' },
+      ],
+      events: Array.from({ length: 205 }, (_, index) => ({
+        time: new Date(Date.parse(started) + index * 1000).toISOString(),
+        number: 2, status: 'running', stage: 'triage',
+      })).concat({
+        time: '2026-01-01T00:06:00.000Z', number: 2, stage: 'local', status: 'running',
+        head: 'a'.repeat(40), result: 'Playwright failed',
+      }, {
+        // Keep the pending question on the first page and issue #1 beyond the cursor.
+        time: '2026-01-01T01:10:00.000Z', number: 3, status: 'running', stage: 'triage',
+      }),
+    };
+    // Keep these summaries after the last thread arrival (00:16:40) so
+    // the first history cursor contains a full Runs page in both scenarios.
+    for (let index = 1; index <= 21; index++) {
+      const earlier = new Date(Date.parse(report.finished) - index * 60000).toISOString();
+      writeFileSync(join(dir, earlier.replaceAll(':', '-') + '.json'), JSON.stringify({
+        binding: fingerprint, started: earlier, finished: earlier, items: [],
+      }));
+    }
+    writeFileSync(join(dir, 'latest.json'), JSON.stringify(report));
+    writeFileSync(join(dir, 'issue-3.json'), JSON.stringify({ state: 'needs-input' }));
+    await viewer.reload();
+    await viewer.waitForSelector('#threadsList button');
+    assert.ok(await viewer.isVisible('#moreHistory'));
+    assert.equal(await viewer.locator('#threadsList button').filter({ hasText: '#1 ·' }).count(), 0);
+    assert.ok(!await viewer.locator('body').evaluate((node) => node.innerText.includes('/tmp/private.log')));
+    await viewer.locator('#threadsList button').filter({ hasText: '#3 ·' }).press('Enter');
+    assert.ok(await viewer.isHidden('#reply'));
+    assert.match(await viewer.textContent('#messages'), /connected/);
+    await viewer.click('#backMail');
+    await viewer.click('#preferences summary');
+    await viewer.fill('#displayName', 'Willow');
+    await viewer.press('#displayName', 'Enter');
+    await viewer.waitForFunction(() => document.querySelector('#profileLabel').textContent === 'Willow');
+    assert.ok(!await viewer.isChecked('#alerts'));
+    await viewer.focus('#batches');
+    await viewer.keyboard.press('Enter');
+    assert.match(await viewer.textContent('#messages'), /Mixed results/);
+    const jump = viewer.locator('#messages button').filter({ hasText: '#1 ·' });
+    assert.ok(!routes.includes(origin + '/api/history'));
+    await viewer.check('#onlyUnread');
+    await viewer.fill('#mailSearch', 'mixed');
+    await viewer.route(origin + '/api/history', (route) =>
+      route.fulfill({ status: 503, json: { error: 'Temporary loss' } }), { times: 1 });
+    await jump.press('Enter');
+    await viewer.waitForSelector('#offline');
+    assert.ok(await viewer.isHidden('#returnMail'));
+    await viewer.evaluate(() => import('/app.js').then((m) => m.load()));
+    await viewer.waitForSelector('#offline', { state: 'hidden' });
+    assert.ok(await viewer.isHidden('#returnMail'));
+    await jump.focus();
+    const retryPosition = await viewer.evaluate(() => window.scrollY);
+    await jump.press('Enter');
+    await viewer.waitForSelector('#returnMail');
+    assert.ok(routes.includes(origin + '/api/history'));
+    assert.match(await viewer.textContent('#threadTitle'), /Sample index/);
+    assert.ok(await viewer.evaluate(() => document.activeElement.tagName === 'ARTICLE'));
+    await viewer.press('#returnMail', 'Enter');
+    assert.ok(await focused(jump));
+    assert.ok(await viewer.isHidden('#returnMail'));
+    assert.equal(await viewer.inputValue('#mailSearch'), 'mixed');
+    assert.ok(await viewer.isChecked('#onlyUnread'));
+    assert.equal(await viewer.evaluate(() => window.scrollY), retryPosition);
+    assert.match(await viewer.textContent('#messages'), /1h 12m/);
+    const newest = viewer.locator('[data-mail-key="newest"]');
+    const refreshViewer = () => viewer.evaluate(() => import('/app.js').then((m) => m.load()));
+    const assertReturn = async (link, query) => {
+      await link.focus();
+      const position = await viewer.evaluate(() => window.scrollY);
+      await viewer.keyboard.press('Enter');
+      await viewer.press('#older', 'Enter');
+      await newest.press('Enter');
+      assert.ok(await focused(viewer.locator('#threadTitle')));
+      await viewer.press('#returnMail', 'Enter');
+      assert.ok(await focused(link));
+      assert.equal(await viewer.inputValue('#mailSearch'), query);
+      assert.ok(await viewer.isChecked('#onlyUnread'));
+      assert.equal(await viewer.evaluate(() => window.scrollY), position);
+    };
+    await viewer.check('#onlyUnread');
+    await viewer.fill('#mailSearch', 'mixed');
+    const second = viewer.locator('#messages button').filter({ hasText: '#2 ·' });
+    await assertReturn(second, 'mixed');
+    assert.match(await viewer.textContent('#messages'), /Mixed results/);
+    await viewer.press('#threads', 'Enter');
+    await viewer.fill('#mailSearch', '#2');
+    await viewer.locator('#threadsList button').filter({ hasText: '#2 ·' }).press('Enter');
+    const implementation = viewer.locator('#messages article').filter({ hasText: 'Implementation report' });
+    assert.match(await implementation.innerText(), /Revision aaaaaaaa · Playwright failed/);
+    assert.ok(await implementation.locator('details p').isHidden());
+    await implementation.locator('summary').press('Enter');
+    assert.ok(await implementation.locator('details p').isVisible());
+    assert.ok((await implementation.innerText()).includes('a'.repeat(40)));
+    assert.ok(!(await implementation.textContent()).includes('/tmp/'));
+    await viewer.press('#older', 'Enter');
+    await viewer.press('#older', 'Enter');
+    const viewRun = viewer.locator('#messages button').filter({ hasText: 'View run' });
+    await assertReturn(viewRun, '#2');
+    assert.ok(await viewer.isVisible('[data-mail-key="later"]'));
+    // Push the origin beyond both previously loaded cursors while viewing
+    // the run. The summary stays on page one, so only Return needs history.
+    const displayedIds = () => viewer.locator('#messages article').evaluateAll((rows) =>
+      rows.map((row) => row.dataset.messageId));
+    const savedPage = await displayedIds();
+    const savedKey = await viewRun.getAttribute('data-mail-key');
+    const savedPosition = await viewRun.evaluate((link) => link.getBoundingClientRect().top);
+    await viewer.keyboard.press('Enter');
+    assert.ok(await focused(viewer.locator('#messages article').first()));
+    await viewer.focus('#threadTitle');
+    for (let index = 0; index < 401; index++) {
+      report.events.push({
+        time: new Date(Date.parse(started) + (600 + index) * 1000).toISOString(),
+        number: 2, status: 'running', stage: 'triage',
+      });
+    }
+    writeFileSync(join(dir, 'latest.json'), JSON.stringify(report));
+    await refreshViewer();
+    assert.ok(await viewer.isVisible('#moreHistory'));
+    const historyRequests = () => routes.filter((url) => url === origin + '/api/history').length;
+    const beforeReturn = historyRequests();
+    await viewer.press('#returnMail', 'Enter');
+    await viewer.waitForSelector('[data-mail-key="' + savedKey + '"]:focus');
+    assert.ok(historyRequests() > beforeReturn);
+    assert.ok(await focused(viewRun));
+    assert.equal(await viewRun.getAttribute('data-mail-key'), savedKey);
+    assert.equal(await viewer.inputValue('#mailSearch'), '#2');
+    assert.ok(await viewer.isChecked('#onlyUnread'));
+    const restoredPosition = await viewRun.evaluate((link) => link.getBoundingClientRect().top);
+    assert.ok(Math.abs(restoredPosition - savedPosition) <= 1);
+    assert.deepEqual(await displayedIds(), savedPage);
+    assert.ok(await viewer.isVisible('[data-mail-key="later"]'));
+
+    // Start with one cursor. The keyboard scenario loaded earlier history,
+    // which would otherwise include the neighbors before Return is tested.
+    await viewer.reload();
+    await viewer.waitForSelector('#threadsList button');
+    await viewer.check('#onlyUnread');
+    await viewer.fill('#mailSearch', 'attempted');
+    await viewer.press('#batches', 'Enter');
+    const runPage = await displayedIds();
+    assert.equal(runPage.length, 20);
+    // Simulate a pointer click that leaves focus on a different button.
+    await jump.focus();
+    const pointerTop = await second.evaluate((link) => {
+      link.scrollIntoView({ block: 'center' });
+      link.addEventListener('mousedown', (event) => event.preventDefault(), { once: true });
+      link.addEventListener('click', () => {
+        window.focusAtClick = document.activeElement.dataset.mailKey;
+      }, { capture: true, once: true });
+      return link.getBoundingClientRect().top;
+    });
+    const otherKey = await jump.getAttribute('data-mail-key');
+    const pointerKey = await second.getAttribute('data-mail-key');
+    await second.click();
+    assert.equal(await viewer.evaluate(() => window.focusAtClick), otherKey);
+    assert.notEqual(pointerKey, otherKey);
+    assert.match(await viewer.textContent('#threadTitle'), /#2 ·/);
+    await viewer.focus('#threadTitle');
+    // Leave the saved run at the final cursor slot with its neighbors on
+    // the next page. The destination thread itself starts beyond that cursor.
+    for (let index = 1; index <= 199; index++) {
+      const later = new Date(Date.parse(report.finished) + index * 60000).toISOString();
+      writeFileSync(join(dir, later.replaceAll(':', '-') + '.json'), JSON.stringify({
+        binding: fingerprint, started: later, finished: later, items: [],
+      }));
+    }
+    const beforeBoundaryRefresh = historyRequests();
+    await refreshViewer();
+    assert.equal(historyRequests(), beforeBoundaryRefresh);
+    assert.ok(await viewer.isVisible('#moreHistory'));
+    const beforeBoundaryReturn = historyRequests();
+    await viewer.press('#returnMail', 'Enter');
+    await viewer.waitForSelector('[data-mail-key="' + pointerKey + '"]:focus');
+    assert.ok(historyRequests() > beforeBoundaryReturn);
+    assert.deepEqual(await displayedIds(), runPage);
+    assert.ok(await focused(second));
+    assert.equal(await viewer.inputValue('#mailSearch'), 'attempted');
+    assert.ok(await viewer.isChecked('#onlyUnread'));
+    const pointerRestored = await second.evaluate((link) => link.getBoundingClientRect().top);
+    assert.ok(Math.abs(pointerRestored - pointerTop) <= 1);
+    await viewer.uncheck('#onlyUnread');
+    await viewer.fill('#mailSearch', '');
+    await viewer.press('#batches', 'Enter');
+    assert.ok(!await viewer.locator('a[href^="https:"]').count());
+    await viewer.check('#onlyUnread');
+    viewer.once('dialog', (dialog) => dialog.accept());
+    await viewer.click('#markAll');
+    await viewer.waitForFunction(() => document.querySelector('#unread').textContent === '0');
+    assert.equal(await viewer.locator('#messages article').count(), 0);
+    assert.match(await viewer.textContent('#mailStatus'), /1 need input/);
+    await viewer.uncheck('#onlyUnread');
+    await viewer.waitForSelector('#messages article');
+    for (const width of [390, 1360]) {
+      await viewer.setViewportSize({ width, height: 844 });
+      assert.ok(await viewer.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    assert.ok(routes.every((url) => url.startsWith(origin + '/')));
+    assert.ok(routes.includes(origin + '/api/history'));
+    assert.ok(routes.every((url) => !url.includes('/api/') ||
+      /\/api\/(status|history|alerts|read-all)$/.test(url)));
+    // A stale tab must stay in the offline view even on a mismatched snapshot.
+    const navigations = [];
+    viewer.on('framenavigated', (frame) => navigations.push(frame.url()));
+    await viewer.route('**/api/status', (route) => route.fulfill({ json: { offline: false } }));
+    await refreshViewer();
+    await viewer.waitForSelector('#offline:visible');
+    await viewer.unroute('**/api/status');
+    await refreshViewer();
+    await viewer.waitForSelector('#offline', { state: 'hidden' });
+
+    // Replace the server on the same port with the same profile binding.
+    const viewerPort = offline.address().port;
+    await new Promise((resolve) => offline.close(resolve));
+    replacement.listen(viewerPort, '127.0.0.1');
+    await once(replacement, 'listening');
+    const denied = viewer.waitForResponse(origin + '/api/status');
+    await refreshViewer();
+    assert.equal((await denied).status(), 403);
+    await viewer.waitForSelector('#offline:visible');
+    await refreshViewer();
+    const write = await fetch(origin + '/api/alerts', {
+      method: 'POST',
+      headers: {
+        origin, 'content-type': 'application/json', 'x-automation': 'offline-inbox', 'x-profile': fingerprint,
+      },
+      body: '{"enabled":true}',
+    });
+    assert.equal(write.status, 403);
+    assert.ok(await viewer.isVisible('#viewer'));
+    assert.ok(await viewer.isHidden('#start'));
+    assert.deepEqual(navigations, []);
+    assert.deepEqual(connectedCalls, []);
+    await viewer.close();
+  } finally {
+    if (replacement.listening) replacement.close();
+    if (offline.listening) offline.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
   assert.deepEqual(errors, []);
   console.log(
     'Isolated UI passed: keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',

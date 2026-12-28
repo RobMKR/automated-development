@@ -31,6 +31,33 @@ const snap = {
     codex: { secondary: { windowDurationMins: 10080, usedPercent: 28, resetsAt: 3900000000 } },
   },
 };
+test('weekly guard persists only observed percentages and reset identity across refresh and resume', async () => {
+  const control = new AbortController();
+  const report = {};
+  const at = Date.UTC(2026, 0, 5);
+  const first = { at, reset: at / 1000 + 86400, left: 92 };
+  let sample = first;
+  const client = {
+    observation: async () => sample,
+    power: async () => ({ battery: 90, onAC: true }),
+  };
+  const budget = monitor(client, config, control, report, () => {});
+  try {
+    await budget.refresh(true);
+    sample = { ...first, at: at + 1000, left: 90 };
+    await budget.refresh(false);
+    assert.deepEqual(report.firstAllowance, first);
+    assert.deepEqual(report.lastAllowance, sample);
+    sample = { ...first, at: at + 2000, reset: first.reset + 604800, left: 1 };
+    await assert.rejects(budget.refresh(false), /reserve/);
+    assert.equal(control.signal.aborted, true);
+    assert.equal(report.firstAllowance.reset, first.reset);
+    assert.equal(report.lastAllowance.reset, sample.reset);
+  } finally {
+    budget.close();
+  }
+});
+
 test('user limits are percentages remaining, defaults are conservative', () => {
   assert.equal(config.maxHours, 1.5);
   assert.equal(config.stopAtPercent, 20);

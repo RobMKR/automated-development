@@ -30,6 +30,24 @@ async function main() {
   }
   if (!['dashboard', 'runner', 'verify', 'test-ui'].includes(command))
     throw Error('Use npm run setup, npm start, npm run verify or npm run runner.');
+  if (command === 'dashboard') {
+    const { values, tokens } = parseArgs({
+      args: argv, tokens: true,
+      options: { profile: { type: 'string' }, offline: { type: 'boolean' } },
+    });
+    if (tokens.some((token) => token.kind !== 'option') || tokens.length !== Object.keys(values).length)
+      throw Error('Use --profile NAME and optional --offline once each');
+    if (values.profile !== undefined) {
+      location(values.profile);
+      process.env.AUTOMATION_PROFILE = values.profile;
+    }
+    if (values.offline) {
+      const { startOffline } = await import('./offline.mjs');
+      return startOffline();
+    }
+    argv.length = 0;
+  } else if (argv.some((arg) => arg.startsWith('--off')))
+    throw Error('Offline viewing requires the dashboard');
   const idx = argv.indexOf('--profile');
   if (idx >= 0) {
     const key = argv[idx + 1];
@@ -38,6 +56,8 @@ async function main() {
     process.env.AUTOMATION_PROFILE = key;
     argv.splice(idx, 2);
   }
+  if (command === 'verify' && argv.length && (argv.length !== 1 || argv[0] !== '--run-checks'))
+    throw Error('Use --run-checks for an isolated container test');
   if (command !== 'test-ui') {
     const { settings, fingerprint, fixture, stateDir } = await import('./settings.mjs');
     if (fixture) throw Error('Test context cannot start real work');
@@ -62,8 +82,6 @@ async function main() {
       if (!settings.checks.every((s) => Object.hasOwn(scripts, s))) throw Error('Missing npm script');
       console.log('Verified', settings.repo, head, settings.checks);
       if (argv.length) {
-        if (argv.length !== 1 || argv[0] !== '--run-checks')
-          throw Error('Use --run-checks for a disposable container test');
         const result = await workspace.test(
           { head, base: head, number: 1, path: settings.checkout },
           25,

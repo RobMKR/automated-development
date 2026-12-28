@@ -9,6 +9,7 @@
     <script type="module" src="/app.js"></script>
   </head>
   <body
+    data-offline="{{offline}}"
     data-binding="{{binding}}"
     data-repo="{{repo}}"
     data-local-issues="{{localIssues}}"
@@ -26,6 +27,7 @@
         <a href="https://github.com/{{repo}}" target="_blank" rel="noreferrer" class="repo"
           >{{owner}} <span>/</span> <b>{{name}}</b> <i data-icon="external"></i
         ></a>
+        <strong id="viewer" hidden>Offline Inbox</strong>
         <span class="local" id="connection">Connecting</span>
         <button id="refresh" title="Refresh GitHub queue" aria-label="Refresh GitHub queue">
           <i data-icon="refresh"></i>
@@ -178,16 +180,33 @@
           <span id="orderNotice" role="status" class="visually-hidden"></span>
           <div id="mail" hidden>
             <div class="mailbar">
+              <strong id="profileLabel"></strong>
+              <details id="preferences">
+                <summary>Local name</summary>
+                <form id="nameForm">
+                  <label>Alert name <input id="displayName" maxlength="28" autocomplete="off"
+                    pattern="[A-Za-z][A-Za-z0-9]*(?:[ \x2d][A-Za-z0-9]+)*" /></label>
+                  <small>Use a short private label. Clear to restore the port.</small>
+                  <button id="saveName">Save name</button>
+                </form>
+              </details>
+            </div>
+            <div class="mailbar">
               <input type="search" id="mailSearch" placeholder="Search issues and messages"
                 aria-label="Search issues and messages" maxlength="120" />
               <button id="threads" aria-pressed="true">Issues</button>
               <button id="batches" aria-pressed="false">Runs</button>
               <label><input type="checkbox" id="alerts" /> macOS alerts</label>
             </div>
+            <div class="mailbar">
+              <label><input type="checkbox" id="onlyUnread" /> Unread only</label>
+              <button id="markAll" title="Includes all issues and runs, even outside search results">Mark entire inbox read</button>
+            </div>
             <p id="mailStatus" role="status"></p>
             <button id="moreHistory" hidden>Load earlier history</button>
             <div id="threadsList"></div>
             <section id="conversation" hidden>
+              <button id="returnMail" hidden>Return to previous view</button>
               <button id="backMail">Back to issues</button>
               <h3 id="threadTitle" tabindex="-1"></h3>
               <div id="messages"></div>

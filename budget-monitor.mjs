@@ -6,10 +6,15 @@ import { run } from './process.mjs';
 const bundled = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
 export const codex = existsSync(bundled) ? bundled : 'codex';
 
-export function remaining(snapshot, now = Date.now()) {
+function weeklyWindow(snapshot) {
   const bucket = snapshot?.rateLimitsByLimitId?.codex ?? snapshot?.rateLimits;
   const windows = [bucket?.primary, bucket?.secondary].filter(Boolean);
   const weekly = windows.find((w) => w.windowDurationMins === 10080);
+  return { bucket, windows, weekly };
+}
+
+export function remaining(snapshot, now = Date.now()) {
+  const { bucket, windows, weekly } = weeklyWindow(snapshot);
   if (
     !weekly ||
     (bucket.limitId && bucket.limitId !== 'codex') ||
@@ -67,9 +72,15 @@ export async function usageClient(signal) {
   try {
     await call('initialize', { clientInfo: { name: 'automation_automated_development', version: '1.0.0' } });
     send({ method: 'initialized' });
+    async function observation() {
+      const snapshot = await call('account/rateLimits/read');
+      const at = Date.now();
+      return { left: remaining(snapshot, at), reset: weeklyWindow(snapshot).weekly.resetsAt, at };
+    }
     return {
       close,
-      read: async () => remaining(await call('account/rateLimits/read')),
+      observation,
+      read: async () => (await observation()).left,
       async models() {
         const all = [];
         let cursor;
@@ -100,15 +111,21 @@ export function selectModels(models) {
 
 export function monitor(client, config, control, report, save) {
   let active;
+  const observe = () => client.observation ? client.observation() :
+    Promise.resolve(client.read()).then((left) => ({ left }));
   async function refresh(starting) {
     control.signal.throwIfAborted();
     try {
-      active ??= Promise.all([client.read(), client.power()]);
-      const [left, power] = await active;
+      active ??= Promise.all([observe(), client.power()]);
+      const [reading, power] = await active;
+      const { left } = reading;
       control.signal.throwIfAborted();
       report.batteryPercent = power?.battery;
       report.onAC = power?.onAC === true;
       if (!Number.isFinite(left) || left > 100 || left < 0) throw Error('Codex usage unavailable');
+      if (report.initialPercent == null && reading.reset !== undefined)
+        report.firstAllowance = reading;
+      report.lastAllowance = reading.reset === undefined ? undefined : reading;
       report.initialPercent ??= left;
       report.remainingPercent = left;
       save();

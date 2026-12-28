@@ -1,8 +1,8 @@
-import { dirname, join, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, join, isAbsolute, resolve } from 'node:path';
+import { privateAccess, readPrivate } from './private-storage.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { run, ghBin } from './process.mjs';
 
 export const directory = join(import.meta.dirname, '.profiles');
 const assert = (value, why) => {
@@ -44,12 +44,17 @@ function validateSelf(p) {
 
 // Only the offline bootstrap provisions targets in the private profile directory.
 // A linked worktree would still share refs and configuration with the running tool.
-export function checkSelfCheckout(profile, p) {
+function checkLayout(profile, p) {
   if (!p.selfDevelopment) {
     assert(!resolve(p.checkout).startsWith(directory + '/'), 'Reserved self-development checkout');
     return;
   }
   validateSelf(p);
+  assert(p.checkout === join(directory, profile, 'checkout'), 'Invalid self checkout location');
+}
+export function checkSelfCheckout(profile, p) {
+  checkLayout(profile, p);
+  if (!p.selfDevelopment) return;
   const root = join(directory, profile, 'checkout');
   assert(
     p.checkout === root &&
@@ -124,6 +129,7 @@ export function realRemote(url, repo) {
   ].includes(url);
 }
 export async function checkOrigin(root, repo) {
+  const { run } = await import('./process.mjs');
   const git = (...args) => run('git', args, { cwd: root });
   assert((await git('rev-parse', '--show-toplevel')) === root, 'Expected the checkout root');
   for (const flags of [[], ['--push']])
@@ -161,6 +167,7 @@ export async function setup(args) {
     checks: args.checks?.split(','),
   });
   await checkOrigin(root, repo);
+  const { run, ghBin } = await import('./process.mjs');
   const gh = async (path) => JSON.parse(await run(ghBin, ['api', '--hostname', 'github.com', path]));
   const [user, r] = await Promise.all([gh('user'), gh('repos/' + repo)]);
   assert(
@@ -213,6 +220,15 @@ export function statePath(p) {
     .digest('hex');
   return join(homedir(), '.automated-development', key);
 }
+export function offlineProfile(name) {
+  const file = basename(location(name));
+  const access = privateAccess(directory);
+  const p = validate(access(() => readPrivate(file)));
+  assert(p.delivery === 'local' && !p.slack, 'Offline requires local delivery without Slack');
+  checkLayout(name, p);
+  return p;
+}
+
 export function loadProfile(name) {
   const p = validate(JSON.parse(readFileSync(location(name), 'utf8')));
   checkSelfCheckout(name, p);

@@ -1,12 +1,13 @@
 import { settings, owner, name, fingerprint } from './settings.mjs';
 import { scopeSnapshot } from './workflow.mjs';
 import {
-  localInbox, localReport, inbox, historyReader, inboxPage, updateInbox, questionKey, prose, publicLabel, publicReport, publicIssues, handoffView,
+  localInbox, localReport, inbox, historyReader, inboxPage, inboxAction, questionKey, prose, publicLabel, publicReport, publicIssues, handoffView,
 } from './inbox.mjs';
 import { claimWriter } from './reporter.mjs';
 import { client } from './local-queue.mjs';
-import { createServer } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { serverFor } from './dashboard-http.mjs';
+export { serverFor };
+import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -43,14 +44,6 @@ const dir = import.meta.dirname;
 const root = settings.checkout;
 const entry = resolve(dir, 'runner.mjs');
 export const port = settings.port;
-const routes = new Map([
-  ['/', ['public/index.html', 'text/html']],
-  ['/style.css', ['public/style.css', 'text/css']],
-  ['/issue-order.mjs', ['issue-order.mjs', 'text/javascript']],
-  ['/app.js', ['public/app.js', 'text/javascript']],
-  ['/icon.svg', ['public/icon.svg', 'image/svg+xml']],
-]);
-
 export function startArgs(data) {
   const args = [];
   for (const key of ['minutes', 'battery', 'reserve', 'rounds', 'issues']) {
@@ -476,13 +469,9 @@ export function localDashboard({
       };
     },
     async action(op, data) {
-      if (['history', 'read', 'alerts', 'answer'].includes(op)) {
+      if (['history', 'read', 'alerts', 'read-all', 'answer'].includes(op)) {
         check(privateView && gh.local, 'Local inbox unavailable');
-        if (op === 'history') {
-          check(typeof data.before === 'string' && /^[a-f0-9]{64}$/.test(data.before), 'Invalid cursor');
-          return { inbox: inboxPage(history(data.version), data.before) };
-        }
-        if (op !== 'answer') return updateInbox(op, data, gh.dir, history);
+        if (op !== 'answer') return inboxAction(op, data, gh.dir, history);
         check(!busy && !active() && status().mode === 'idle', 'Run in progress');
         busy = true;
         try {
@@ -551,96 +540,6 @@ export function localDashboard({
   };
 }
 
-export function serverFor(adapter, listenPort = port) {
-  return createServer(async (req, res) => {
-    const host = req.headers.host;
-    const bound = listenPort || req.socket.localPort;
-    const send = (code, data, type = 'application/json') => {
-      res.writeHead(code, {
-        'Content-Type': type + '; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'X-Frame-Options': 'DENY',
-        'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy':
-          "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
-      });
-      res.end(type === 'application/json' ? JSON.stringify(data) : data);
-    };
-    if (
-      !['127.0.0.1:' + bound, 'localhost:' + bound].includes(host) ||
-      (req.headers.origin && req.headers.origin !== 'http://' + host) ||
-      ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])
-    )
-      return send(403, { error: 'Local only' });
-    try {
-      if (req.method === 'GET' && routes.has(req.url)) {
-        const [path, type] = routes.get(req.url);
-        if (req.url === '/') {
-          const local = settings.delivery === 'local';
-          const bindings = {
-            binding: fingerprint,
-            final: local ? 'Handoff' : 'Merge',
-            destination: local ? 'Local' : 'GitHub',
-            repo: settings.repo,
-            owner,
-            name,
-            mode: settings.delivery,
-            localIssues: String(!!settings.localIssues),
-            merge: String(!local && settings.merge),
-            slack: !local && settings.slack ? '#' + settings.slack.name : 'Disabled',
-            policy: settings.selfDevelopment
-              ? 'Local self-development. Every revision requires human review before installation.'
-              : local
-                ? 'Local only. Work stays on a local branch for review.'
-                : settings.merge
-                  ? 'Requires Astra approval and passing checks.'
-                  : 'Draft PRs only. Merging disabled by profile.',
-            queue: settings.localIssues
-              ? 'This profile reads local issue files only.'
-              : local
-                ? 'The queue is private to this checkout. GitHub is read-only.'
-                : 'Queue adds automation:ready on GitHub.',
-          };
-          return send(
-            200,
-            readFileSync(resolve(dir, path), 'utf8').replace(/{{(\w+)}}/g, (_, k) => bindings[k]),
-            type,
-          );
-        }
-        return send(200, readFileSync(resolve(dir, path)), type);
-      }
-      if (req.headers['x-automation'] !== 'dashboard' || req.headers['x-profile'] !== fingerprint)
-        return send(403, { error: 'Dashboard only' });
-      if (req.method === 'GET' && req.url === '/api/status')
-        return send(200, { ...(await adapter.status()), manualOrder: true });
-      if (
-        req.method === 'POST' &&
-        /^\/api\/(start|stop|pause|after|continue|resume|resume-issue|queue|remove|refresh|history|read|alerts|answer)$/.test(req.url) &&
-        req.headers.origin === 'http://' + host &&
-        req.headers['content-type'] === 'application/json'
-      ) {
-        let body = '';
-        for await (const chunk of req) {
-          body += chunk;
-          check(body.length <= 2048, 'Request too large');
-        }
-        const result = await adapter.action(req.url.slice(5), JSON.parse(body));
-        return send(200, { ok: true, ...result });
-      }
-      send(404, { error: 'Not found' });
-    } catch (error) {
-      if (localInbox || ['/api/history', '/api/read', '/api/alerts', '/api/answer'].includes(req.url))
-        return send(400, { error: 'Could not confirm this change. Refresh and check the queue, scope and plain text.' });
-      const msg = error.message;
-      send(400, {
-        error: /^(node|gh|git|codex|\/)/.test(msg)
-          ? 'Command failed. Refresh and check the local runner report.'
-          : msg.slice(0, 170),
-      });
-    }
-  });
-}
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dashboard = localDashboard();
   const server = serverFor(dashboard);

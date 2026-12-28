@@ -1,4 +1,4 @@
-import { localInbox, localSave } from './inbox.mjs';
+import { localInbox, localSave, safeHead } from './inbox.mjs';
 import { client } from './local-queue.mjs';
 import { settings, fingerprint } from './settings.mjs';
 import { spawn } from 'node:child_process';
@@ -208,6 +208,7 @@ export function reportSaver(report, checkpoint, onStage) {
     const prior = report.events?.at(-1);
     if (completedChecks && item?.ci && prior?.stage === 'local' && prior.status === 'running' &&
         prior.number === item.number && item.ci.head === item.head) {
+      prior.head = safeHead(item.ci.head);
       prior.result =
         item.ci.state === 'passed'
           ? 'Local checks passed'
@@ -279,7 +280,9 @@ async function main(config) {
       checkLaunch(config.mode, prior);
       const state = controlStatus(prior, false, commands.read);
       if (state.mode !== 'idle') {
+        const legacyCheckpoint = prior.suspended && !prior.interruptions?.length;
         report = resumeReport(prior, state, config.mode === 'recover');
+        if (localInbox && legacyCheckpoint) report.legacyCheckpoint = true;
         delete report.failedRun;
         config = report.config;
         if (state.after) commands.write(report.session, 'after');

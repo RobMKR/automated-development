@@ -57,12 +57,24 @@ const stages = {
   review: [3, 'Astra is reviewing', 'astra'],
   merge: [4, 'Verifying and merging', 'git'],
 };
+const viewingOffline = document.body.dataset.offline === 'true';
+if (viewingOffline) {
+  for (const node of document.querySelectorAll(
+    '.actions, #refresh, aside, nav > :not(#inbox), .layout > :not(.activity), #reply'))
+    node.inert = true;
+  $('viewer').hidden = false;
+  $('offline').textContent = 'Local server disconnected. Showing saved history. Reconnecting…';
+  $('queue').setAttribute('aria-pressed', 'false');
+  $('inbox').setAttribute('aria-pressed', 'true');
+  $('answer').disabled = true;
+  $('submitReply').disabled = true;
+}
 const repo = 'https://github.com/' + document.body.dataset.repo + '/';
 const localIssues = document.body.dataset.localIssues === 'true';
-if (localIssues) document.querySelector('a.repo').removeAttribute('href');
+if (viewingOffline || localIssues) document.querySelector('a.repo').removeAttribute('href');
 const storageKey = (key) => document.body.dataset.repo + ':' + document.body.dataset.mode + ':' + key;
 let data = {},
-  tab = 'queue',
+  tab = viewingOffline ? 'inbox' : 'queue',
   revision = 0,
   busy = false,
   lastList = '',
@@ -82,7 +94,7 @@ function el(tag, text, cls) {
 }
 function link(label, url) {
   const a = el('a', label);
-  if (!localIssues && url.startsWith(repo)) {
+  if (!viewingOffline && !localIssues && url.startsWith(repo)) {
     a.href = url;
     a.target = '_blank';
     a.rel = 'noreferrer';
@@ -94,7 +106,7 @@ function alertUser(msg) {
   $('message').textContent = msg;
 }
 async function api(path, body) {
-  const headers = { 'X-Automation': 'dashboard', 'X-Profile': document.body.dataset.binding };
+  const headers = { 'X-Automation': viewingOffline ? 'offline-inbox' : 'dashboard', 'X-Profile': document.body.dataset.binding };
   const req = { headers, signal: AbortSignal.timeout(125000) };
   if (body) {
     headers['Content-Type'] = 'application/json';
@@ -169,10 +181,13 @@ async function action(path, body = {}) {
   list();
   try {
     await api(path, body);
-    if (path === 'alerts' && data.inbox) data.inbox.alerts = body.enabled;
+    if (path === 'answer') drafts.delete(body.question);
+    if (path === 'alerts' && data.inbox && body.enabled !== undefined) data.inbox.alerts = body.enabled;
     if (path === 'start' || path === 'resume' || path === 'resume-issue') switchTab('log');
   } catch (err) {
-    alertUser(err.message);
+    alertUser(path === 'read' ? 'Could not confirm the read selection. Refresh and select the remaining unread messages again.' :
+      path === 'read-all' ? 'Could not finish marking the Inbox read. Refresh and retry the remaining messages.' :
+      path === 'alerts' ? 'Could not save preferences. Check the connection and use a short private label.' : err.message);
   } finally {
     pendingAlerts = undefined;
     busy = false;
@@ -230,6 +245,7 @@ function runControls() {
       : '');
 }
 function controls() {
+  if (viewingOffline) return;
   const { live, battery, usage } = data;
   const issues = displayIssues();
   const limits = cfg(),
@@ -896,10 +912,17 @@ function resumeButton(issue) {
   return b;
 }
 
+let nameEdited = false;
+let destination;
+const trail = [];
+const showUnread = () => $('onlyUnread').checked;
 let thread, batches = false, offset = 0, mailKey;
 const mailDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 function openThread(number) {
+  destination = undefined;
+  trail.length = 0;
+  $('returnMail').hidden = true;
   thread = number;
   offset = 0;
   renderInbox(false);
@@ -914,23 +937,107 @@ $('moreHistory').onclick = () => {
 let pendingAlerts;
 function replaceMailRows(container, rows) {
   const focused = container.contains(document.activeElement) && document.activeElement.dataset.mailKey;
+  const message = focused && document.activeElement.dataset.messageId;
   container.replaceChildren(...rows);
   if (focused) {
     const target = Array.from(container.querySelectorAll('[data-mail-key]'))
       .find((node) => node.dataset.mailKey === focused);
-    if (target && !target.disabled) target.focus();
+    const fallback = message && Array.from(container.querySelectorAll('article'))
+      .find((row) => row.dataset.messageId === message);
+    const next = target && !target.disabled ? target : fallback ||
+      (container === $('threadsList') ? $('mailSearch') : $('threadTitle'));
+    next.focus({ preventScroll: true });
   }
 }
+const expanded = new Set();
+const drafts = new Map();
+$('answer').oninput = () => {
+  const key = $('reply').dataset.key;
+  if (key) drafts.set(key, $('answer').value);
+};
+function durationLabel(ms) {
+  const seconds = Math.floor(ms / 1000);
+  return Math.floor(seconds / 3600) + 'h ' + Math.floor(seconds / 60) % 60 + 'm ' + seconds % 60 + 's elapsed';
+}
+
+function needsHistory(messages) {
+  if (!destination.id)
+    return !messages.some((m) => m.run === destination.run && m.number === destination.number);
+  // The link can be the last entry before a cursor. Fetch through the
+  // oldest row of the saved page, even for threads shown in reverse order.
+  return !messages.some((m) => m.id === destination.id) ||
+    !messages.some((m) => m.id === destination.oldestId);
+}
+
+function visitRun(link, message, pageIndex, oldestId, number) {
+  const origin = { thread, batches, offset, pageIndex, oldestId, query: $('mailSearch').value, unread: showUnread(),
+    id: message.id, key: link.dataset.mailKey, scroll: window.scrollY, top: link.getBoundingClientRect().top };
+  navigateInbox({ run: message.run, number: number || undefined, origin });
+}
+
+function navigateInbox(target) {
+  destination = target;
+  if (data.inbox.more && needsHistory(data.inbox.messages)) load();
+  else showDestination();
+}
+
+function showDestination() {
+  const target = destination;
+  destination = undefined;
+  batches = !target.number;
+  thread = target.number;
+  $('mailSearch').value = target.query || '';
+  $('onlyUnread').checked = !!target.unread;
+  const history = data.inbox.messages.filter((m) =>
+    (batches ? !m.number : m.number === thread) && matchesInbox(m, inboxQuery()));
+  offset = target.offset || 0;
+  const index = history.findIndex((m) => target.id ? m.id === target.id : m.run === target.run);
+  // Keep the original neighbors on return. Snapping to a multiple of 20
+  // can put the link last, leaving too little space below it to restore scroll.
+  if (index >= 0) offset = target.id ? Math.max(0, index - target.pageIndex) : Math.floor(index / 20) * 20;
+  mailKey = undefined;
+  renderInbox(false, target.id);
+  // Commit only after the destination has loaded. Failure or cancellation
+  // leaves the original trail intact for a retry in either direction.
+  if (target.id) trail.pop();
+  else trail.push(target.origin);
+  $('returnMail').hidden = !trail.length;
+  const id = target.id || history.find((m) => m.run === target.run)?.id;
+  const entries = Array.from($('messages').querySelectorAll('[data-message-id]'));
+  const node = (target.key && entries.find((el) => el.dataset.mailKey === target.key)) ||
+    entries.find((el) => el.dataset.messageId === id);
+  (node || $('threadTitle')).focus();
+  if (target.scroll !== undefined) {
+    const scroll = node && target.key
+      ? window.scrollY + node.getBoundingClientRect().top - target.top
+      : target.scroll;
+    window.scrollTo(0, scroll);
+  }
+}
+$('returnMail').onclick = () => {
+  const previous = trail.at(-1);
+  if (!previous) return;
+  navigateInbox({ ...previous, number: previous.thread });
+};
+
 const inboxQuery = () => $('mailSearch').value.toLowerCase().trim();
 function matchesInbox(m, query) {
-  return [m.number && '#' + m.number, m.title, m.text].join(' ').toLowerCase().includes(query);
+  return (!showUnread() || m.unread) && [m.number && '#' + m.number, m.title, m.actor, m.outcome || m.text,
+    m.condition, m.revision, m.evidence, m.totals, m.detail,
+    ...(m.issues || []).map((issue) => '#' + issue.number)].join(' ').toLowerCase().includes(query);
 }
-function renderInbox(keepPosition = true) {
+function renderInbox(keepPosition = true, returnId) {
   const box = data.inbox;
   $('inbox').hidden = !box;
   $('items').hidden = tab === 'inbox' && !!box;
   $('mail').hidden = !$('items').hidden;
   if (!box) return;
+  const label = box.displayName || 'Port ' + location.port;
+  $('profileLabel').textContent = label;
+  if (viewingOffline) {
+    document.title = label + ' · Offline Inbox';
+    $('viewer').textContent = 'Offline Inbox';
+  }
   const unread = box.unread ?? box.messages.filter((m) => m.unread).length;
   $('unread').textContent = unread;
   $('inbox').setAttribute('aria-label', 'Inbox · ' + unread + ' unread');
@@ -939,18 +1046,22 @@ function renderInbox(keepPosition = true) {
   $('moreHistory').disabled = !connected || busy || !!edits.size;
   $('alerts').checked = pendingAlerts ?? box.alerts;
   $('alerts').disabled = !connected || busy || !!edits.size;
+  if (!nameEdited && document.activeElement !== $('displayName')) $('displayName').value = box.displayName || '';
+  $('saveName').disabled = $('alerts').disabled;
+  $('markAll').disabled = $('alerts').disabled || !unread || !box.version;
   $('threads').setAttribute('aria-pressed', String(!batches));
   $('batches').setAttribute('aria-pressed', String(batches));
   const query = inboxQuery();
   const active = box.messages.filter((m) => m.action);
   const writable = connected && !busy && !edits.size;
-  const idle = writable && !data.live && data.control?.mode === 'idle';
-  // A pagination cursor can change on a heartbeat without changing any row.
-  const key = JSON.stringify([box.messages, unread, box.pending, thread, batches, query, offset, connected, writable, idle]);
+  const idle = !viewingOffline && writable && !data.live && data.control?.mode === 'idle';
+  // Read controls capture the version of the rows they display.
+  const key = JSON.stringify([box.version, box.messages, unread, box.pending, thread, batches, query, showUnread(), offset, connected, writable, idle]);
   if (mailKey === key) return;
   mailKey = key;
   $('mailStatus').textContent = unread + ' unread · ' + (box.pending ?? active.length) + ' need input' +
-    (connected ? '' : ' · Offline');
+    (viewingOffline ? ' · Answer questions later in a connected dashboard' : '') +
+    (connected ? '' : ' · Disconnected');
   $('threadsList').hidden = !!thread || batches;
   $('conversation').hidden = !$('threadsList').hidden;
   const matches = (m) => matchesInbox(m, query);
@@ -970,6 +1081,8 @@ function renderInbox(keepPosition = true) {
       row.dataset.mailKey = 'issue-' + n;
       row.append(el('small', mailDate.format(new Date(group[0].time)) +
         (count ? ' · ' + count + ' unread' : '') + (group.some((m) => m.action) ? ' · Needs input' : '')));
+      const latest = group.find((m) => m.kind || m.detail || m.action);
+      if (latest) row.append(el('small', (latest.actor || 'Coordinator') + ' · ' + latest.text.split(' · ', 1)[0].slice(0, 80)));
       rows.push(row);
     }
     replaceMailRows($('threadsList'), rows.length ? rows : [el('p', 'No matching issues')]);
@@ -989,17 +1102,85 @@ function renderInbox(keepPosition = true) {
       mailKey = undefined;
     }
   }
+  if (offset >= history.length) offset = Math.max(0, Math.floor((history.length - 1) / 20) * 20);
   const displayed = history.slice(offset, offset + 20);
+  const oldestId = displayed.at(-1)?.id;
+  // Projections arrive newest first, with reverse checkpoint ties.
+  if (!batches) {
+    if (displayed.some((m) => m.run)) displayed.reverse();
+    else displayed.sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+  }
+  const summaries = new Set(box.messages.filter((m) => m.issues).map((m) => m.run));
+  // Arrivals can move the original View run link into the middle of a page.
+  // Keep the single link for that run on the saved row.
+  const anchor = displayed.find((m) => m.id === (returnId || focusedId));
   const rows = displayed.map((m) => {
+    // Threads display in reading order, but pagination counts from newest.
+    const pageIndex = history.indexOf(m, offset) - offset;
     const row = el('article');
     const time = el('time', mailDate.format(new Date(m.time)));
     time.dateTime = m.time;
-    row.append(time);
+    row.tabIndex = -1;
+    row.dataset.messageId = m.id;
+    row.dataset.mailKey = 'entry-' + m.id;
+    const label = m.actor || 'Coordinator';
+    row.append(el('b', label), time);
     if (m.action) row.append(el('strong', 'Needs input'));
-    row.append(el('p', m.text));
+    const [headline, ...parts] = (m.outcome || m.text).split(' · ');
+    const urgent = m.action || /blocked|failed|input|paused|stopped/i.test(headline);
+    row.className = urgent ? 'attentionRow' : '';
+    const mark = urgent ? '!' : m.kind === 'REQUEST_CHANGES' ? '↺' :
+      /passed|reviewed/i.test(headline) ? '✓' : m.kind === 'NEEDS_CLARIFICATION' ? '?' : '·';
+    row.append(el('span', mark + ' ' + headline, 'headline'));
+    if (m.issues) {
+      const facts = parts.slice();
+      if (m.started) facts.unshift('Started ' + mailDate.format(new Date(m.started)));
+      if (Number.isFinite(m.elapsed)) facts.push(durationLabel(m.elapsed));
+      if (Number.isFinite(m.allowance))
+        facts.push('Account observation · weekly remaining down ' + m.allowance + ' percentage points');
+      if (m.condition) facts.push('Stop condition · ' + m.condition);
+      row.append(el('p', facts.join(' · ')));
+      for (const issue of m.issues) {
+        const link = button('#' + issue.number + ' · ' + issue.result, (event) =>
+          visitRun(event.currentTarget, m, pageIndex, oldestId, issue.number));
+        link.dataset.mailKey = 'jump-' + m.id + '-' + issue.number;
+        link.dataset.messageId = m.id;
+        row.append(link);
+      }
+    } else {
+      const detail = [...parts, m.revision].filter(Boolean).join(' · ');
+      if (detail && !m.question && (detail.length > 130 || /[a-f0-9]{40}/.test(detail))) {
+        const disclosure = el('details');
+        const toggle = el('summary', 'Details');
+        toggle.dataset.mailKey = 'detail-' + m.id;
+        toggle.dataset.messageId = m.id;
+        disclosure.open = expanded.has(m.id);
+        disclosure.ontoggle = () => {
+          if (disclosure.isConnected) disclosure.open ? expanded.add(m.id) : expanded.delete(m.id);
+        };
+        disclosure.append(toggle, el('p', detail));
+        row.append(disclosure);
+      } else if (detail) row.append(el('p', detail));
+      if (m.detail) row.append(el('p', m.detail));
+      if (m.revision) row.append(el('small', 'Revision ' + m.revision.slice(0, 8) +
+        (m.evidence ? ' · ' + m.evidence : '')));
+      else if (m.evidence) row.append(el('small', m.evidence));
+      if (m.totals) row.append(el('small', m.totals));
+      if (m.run && summaries.has(m.run) && (m.run !== anchor?.run || m === anchor)) {
+        summaries.delete(m.run);
+        const link = button('View run', (event) => visitRun(event.currentTarget, m, pageIndex, oldestId));
+        link.dataset.mailKey = 'jump-' + m.id;
+        link.dataset.messageId = m.id;
+        row.append(link);
+      }
+    }
+    if (m.action && viewingOffline) row.append(el('small', 'Reopen connected to answer privately.'));
     if (m.unread) {
-      const read = button('Mark read', () => action('read', { ids: [m.id] }));
+      const read = button('Mark read', () => action('read', { ids: [m.id], version: box.version }));
       read.dataset.mailKey = 'read-' + m.id;
+      read.title = 'Mark read · ' + headline.slice(0, 80);
+      read.setAttribute('aria-label', read.title);
+      read.textContent = '●';
       read.dataset.messageId = m.id;
       read.disabled = !writable;
       row.append(read);
@@ -1008,28 +1189,61 @@ function renderInbox(keepPosition = true) {
   });
   const ids = displayed.filter((m) => m.unread).map((m) => m.id);
   if (ids.length) {
-    const read = button('Mark displayed read', () => action('read', { ids }));
+    const read = button('Mark displayed read', () => action('read', { ids, version: box.version }));
     read.dataset.mailKey = 'page-' + ids.join('-');
     read.disabled = !writable;
     rows.unshift(read);
   }
   if (offset) {
-    const newest = button('Newest', () => openThread(thread));
+    const newest = button('Newest', () => {
+      offset = 0;
+      renderInbox(false);
+      $('threadTitle').focus();
+    });
     newest.dataset.mailKey = 'newest';
     rows.unshift(newest);
+    if (offset > 20) {
+      const later = button('Later messages', () => {
+        offset -= 20;
+        renderInbox(false);
+        $('threadTitle').focus();
+      });
+      later.dataset.mailKey = 'later';
+      rows.unshift(later);
+    }
   }
   replaceMailRows($('messages'), rows.length ? rows : [el('p', 'No matching messages')]);
   $('older').hidden = offset + displayed.length >= history.length;
-  const question = displayed.find((m) => m.question) ||
-    (openQuestion && history.find((m) => m.question === openQuestion));
-  $('reply').hidden = !question;
-  if ($('reply').dataset.key !== question?.question) $('answer').value = '';
+  const question = (openQuestion && history.find((m) => m.question === openQuestion)) ||
+    displayed.find((m) => m.question);
+  $('reply').hidden = viewingOffline || !question;
+  if ($('reply').dataset.key !== question?.question) $('answer').value = drafts.get(question?.question) || '';
   $('reply').dataset.key = question?.question || '';
   $('reply').dataset.messageId = question?.id || '';
   $('question').textContent = question?.text || '';
   $('submitReply').disabled = !idle;
   $('answer').disabled = !idle;
 }
+$('onlyUnread').onchange = () => {
+  offset = 0;
+  renderInbox(false);
+};
+$('markAll').onclick = () => {
+  const { version } = data.inbox;
+  if (confirm('Mark this entire profile read, including all issues and runs across all pages and filters?'))
+    action('read-all', { version });
+};
+$('displayName').oninput = () => { nameEdited = true; };
+$('nameForm').onsubmit = async (event) => {
+  event.preventDefault();
+  const displayName = $('displayName').value;
+  await action('alerts', { displayName });
+  if (displayName === data.inbox?.displayName && displayName === $('displayName').value) {
+    nameEdited = false;
+    $('preferences').open = false;
+    $('preferences').querySelector('summary').focus();
+  }
+};
 $('mailSearch').oninput = () => openThread();
 $('backMail').onclick = () => openThread();
 $('threads').onclick = () => {
@@ -1056,6 +1270,7 @@ $('reply').onsubmit = (event) => {
 
 function list() {
   renderInbox();
+  if (viewingOffline) return;
   const { live, report: r } = data,
     issues = displayIssues();
   $('queueOrder').hidden = tab !== 'queue';
@@ -1191,7 +1406,7 @@ const sortNames = {
 };
 let queueOrder = defaultOrder;
 try {
-  queueOrder = issueOrder(localStorage.getItem(storageKey('order')) || defaultOrder);
+  if (!viewingOffline) queueOrder = issueOrder(localStorage.getItem(storageKey('order')) || defaultOrder);
 } catch {}
 const activeOrder = () => (data.live ? data.report?.config?.order || defaultOrder : queueOrder);
 const pickerOrder = () => $('primarySort').value + ',' + $('secondarySort').value;
@@ -1309,7 +1524,11 @@ $('resetFilters').onclick = () => {
 };
 $('labelFilter').onchange = $('eligible').onchange = choices;
 function switchTab(name) {
-  if (name !== 'inbox') extraHistory = 0;
+  if (viewingOffline && name !== 'inbox') return;
+  if (name !== 'inbox') {
+    extraHistory = 0;
+    destination = undefined;
+  }
   tab = name;
   for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).setAttribute('aria-pressed', String(t === tab));
   list();
@@ -1318,7 +1537,8 @@ function missingInboxSelection(messages) {
   const { messageId, mailKey } = document.activeElement.dataset;
   const questionId = !$('conversation').hidden && $('reply').dataset.messageId;
   const query = inboxQuery();
-  return (messageId && !messages.some((m) => m.id === messageId)) ||
+  return (destination && needsHistory(messages)) ||
+    (messageId && !messages.some((m) => m.id === messageId)) ||
     (questionId && !messages.some((m) => m.id === questionId)) ||
     (mailKey?.startsWith('issue-') && !messages.some((m) => 'issue-' + m.number === mailKey && matchesInbox(m, query)));
 }
@@ -1329,6 +1549,7 @@ export async function load() {
   clearTimeout(timer);
   try {
     const snapshot = await api('status');
+    if (!!snapshot.offline !== viewingOffline) throw Error('Dashboard mode changed');
     // Keep previously opened pages while their server snapshot is current.
     // Rebuild by cursor after a new arrival, queue change or read receipt.
     if (tab === 'inbox' && snapshot.inbox) {
@@ -1363,9 +1584,15 @@ export async function load() {
     connected = true;
     $('connection').textContent = 'Localhost:' + location.port;
     $('connection').className = 'local on';
+    if (destination) showDestination();
+    if (viewingOffline) {
+      renderInbox();
+      return;
+    }
     render();
   } catch {
     if (id !== revision) return;
+    destination = undefined;
     connected = false;
     $('offline').hidden = false;
     document.body.classList.add('offline');
@@ -1374,6 +1601,7 @@ export async function load() {
     focusKey = '';
     $('connection').textContent = 'Offline';
     $('connection').className = 'local';
+    if (viewingOffline) return renderInbox();
     tick();
     list();
     controls();
@@ -1416,9 +1644,9 @@ $('close').onclick = () => $('picker').close();
 $('search').oninput = choices;
 for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).onclick = () => switchTab(t);
 try {
-  setForm(JSON.parse(localStorage.getItem(storageKey('run')) || '{}'));
+  if (!viewingOffline) setForm(JSON.parse(localStorage.getItem(storageKey('run')) || '{}'));
 } catch {}
-setInterval(tick, 1000);
+if (!viewingOffline) setInterval(tick, 1000);
 controls();
 list();
 load();

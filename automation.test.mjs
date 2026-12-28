@@ -57,6 +57,14 @@ test('missing and stale weekly snapshots stop work, including when other windows
   });
   assert.throws(() => selectModels(['gpt-6.2-sol']));
 });
+test('Sol uses high effort for coding and rechecks while Astra keeps medium effort', async () => {
+  const { modelArgs } = await import('./worker.mjs');
+  const models = selectModels(['gpt-6.2-sol', 'gpt-6.3-astra']);
+  for (const stage of ['implement', 'fix', 'recheck'])
+    assert.deepEqual(modelArgs(stage, models), ['--model', models.Sol, '--effort', 'high']);
+  for (const stage of ['triage', 'review'])
+    assert.deepEqual(modelArgs(stage, models), ['--model', models.Astra, '--effort', 'medium']);
+});
 test('only confirmed external power lifts the battery floor, even when charging is paused', () => {
   const line = ' -InternalBattery-0 (id=7)\t12%; not charging; present: true';
   const ac = parsePower("Now drawing from 'AC Power'\n" + line);

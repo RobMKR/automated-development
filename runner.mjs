@@ -1,4 +1,4 @@
-import { localInbox, localSave } from './inbox.mjs';
+import { localInbox, localSave, safeHead } from './inbox.mjs';
 import { client } from './local-queue.mjs';
 import { settings, fingerprint } from './settings.mjs';
 import { spawn } from 'node:child_process';
@@ -201,13 +201,23 @@ export async function work(
 export function reportSaver(report, checkpoint, onStage) {
   const stage = (item) => item && '#' + item.number + ' ' + item.stage + ' ' + item.status;
   let last = stage(report?.items.at(-1));
+  // An installed checkpoint can predate runningHead. Capture its revision
+  // while the item still describes this pending check, before a transition
+  // can advance the issue or replace its head.
+  const active = report?.items.at(-1);
+  const pending = report?.events?.at(-1);
+  const startingHead = active?.stage === 'local' && active.status === 'running' &&
+    pending?.number === active.number && pending.stage === 'local' && pending.status === 'running' &&
+    !pending.result && pending.head == null && pending.runningHead == null ? safeHead(active.head) : undefined;
   return function save(files = [], { completedChecks = false, restored = false } = {}) {
     const item = report.items.at(-1);
     // Record the outcome as soon as checks complete. A main update clears
     // the verification evidence before saving the next stage.
     const prior = report.events?.at(-1);
+    if (startingHead && prior === pending && prior.runningHead == null) prior.runningHead = startingHead;
     if (completedChecks && item?.ci && prior?.stage === 'local' && prior.status === 'running' &&
         prior.number === item.number && item.ci.head === item.head) {
+      prior.head = safeHead(item.ci.head);
       prior.result =
         item.ci.state === 'passed'
           ? 'Local checks passed'
@@ -231,6 +241,9 @@ export function reportSaver(report, checkpoint, onStage) {
         round: item.round,
         reviewRound: item.reviewRound,
         testFix: item.testFix,
+        // Stage receipts need the starting revision even if this check
+        // is interrupted. Only completion establishes a result head.
+        ...(item.stage === 'local' && item.status === 'running' ? { runningHead: safeHead(item.head) } : {}),
       });
       onStage(message, report.events.at(-1), item);
     }
@@ -279,7 +292,9 @@ async function main(config) {
       checkLaunch(config.mode, prior);
       const state = controlStatus(prior, false, commands.read);
       if (state.mode !== 'idle') {
+        const legacyCheckpoint = prior.suspended && !prior.interruptions?.length;
         report = resumeReport(prior, state, config.mode === 'recover');
+        if (localInbox && legacyCheckpoint) report.legacyCheckpoint = true;
         delete report.failedRun;
         config = report.config;
         if (state.after) commands.write(report.session, 'after');

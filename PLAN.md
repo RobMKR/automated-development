@@ -1,25 +1,61 @@
 # Automated Development audit and improvement roadmap
 
-## Milestone 2 — Inbox 2.0 and an offline dashboard (next)
+## Milestone 2 — Stop repeated reviews and give inbox messages stable IDs
+
+**Workflow #14 is on hold.** Leave it unqueued and unstarted. Local workflow #13 stopped at its tenth review with changes requested. The separate correction passed local checks but has no independent approval. The installed Milestone 1 inbox remains in use. This plan authorizes no workflow, installation, push or external update.
+
+Local Inbox 2.0 workflows #5–#13 produced 78 commits and 51 Astra code reviews without an approved release. Replacing an issue gave the same work another review budget. Meanwhile, restoring an earlier event could change the position of every later message. Fix these two causes before another attempt to deliver the dashboard.
+
+### 2a · P0 · Stop repeated reviews before the next worker starts
+
+**First deliverable.** Add a coordinator check in `workflow.mjs` before dispatching another fix, update or review. Persist the decision in the private checkpoint. Test with scripted workers and disposable profiles.
+
+- Give each change a durable ID within its profile. Carry it through pause, recovery, requeue and explicitly linked replacement issues. Track the agreed acceptance criteria, revisions, open and resolved findings, attempts and elapsed time together. A new issue number or session cannot reset the counters. Keep unrelated changes independent.
+- Have Astra identify the affected acceptance criterion, failing scenario and evidence for each blocker. Compare these across rounds even if the wording or finding number changes. Separate newly discovered improvements from release blockers. A correctness, privacy or safety regression still blocks release.
+- **Proposed defaults** — Stop when the same blocker survives two attempted fixes or after three consecutive reviews request changes, whichever comes first. Count failed test fixes toward a total change budget as well as the existing per-round limit. Enforce the earliest applicable limit, including configured rounds, time, battery and the 30% weekly reserve.
+- Save one **Architecture review required** outcome with the last tested commit, checks, unresolved examples, elapsed time and a recommended smaller change or design revision. Show this reason ahead of the batch stop condition. Release the runner lock. Never automatically retry, open a successor or turn the stop into approval.
+- Resuming work after this stop requires a recorded design decision, revised scope or approach, an explicit new budget and operator authorization. Retain the earlier history. A fresh independent review of the exact passing commit and separate installation approval remain mandatory.
+
+**Accept when** a simulated replay of #13 stops by the third request for changes, before another Sol fix or Astra review. A repeated blocker stops work after two unsuccessful fixes even across a restart and a linked issue. Test a changing list of blockers, repeated saves, a stricter configured cap and a successful review. Assert the exact worker call count, one durable explanation and zero launches after the stop.
+
+### 2b · P0 · Assign permanent message IDs at creation
+
+**Second deliverable.** Change the checkpoint writer before changing the dashboard. In `runner.mjs`, `reporter.mjs` and the local handoff path, persist a versioned run ID, attempt ID and opaque ID for each new logical message in the same durable write as its source. Publish to Inbox and optional notifications only after persistence. A resumed session gets a new control token and retains its saved identities.
+
+- Give a running stage, its result, a question, a reply, an interruption and a run summary separate IDs. Reuse an ID when enriching or replaying the same message. Give a genuine retry or a different revision its own identity, even with identical text and timestamps. Keep a message's ID independent of array position, display text, counters and clock precision.
+- In `inbox.mjs`, deduplicate checkpoint and archive copies by profile and message ID. Use that identity for read receipts and dashboard selections. Validate the whole selection before writing. Reject stale or conflicting ownership, leave concurrent arrivals unread and keep pending questions independent of read state.
+
+**Accept when** two profiles with the same issue number remain isolated. Insert two missing starts, rotate an archive, pause, resume and restart. Existing messages keep their identities and read states, a repeated save creates no duplicate, and a new retry starts unread. Simulate a crash after persistence and before delivery. Reopening history must never resend old alerts.
+
+### 2c · P0 · Isolate compatibility with older history
+
+Route records without IDs through a separate legacy reader. Preserve original reports and receipts. Match old receipts only when the evidence identifies one compatible owner. Leave ambiguous messages unread and explain the uncertainty locally. Keep legacy matching out of the writer for new messages.
+
+**Accept when** mixed old and new histories work in either import order. Cover missing revisions, mixed timestamp precision, conflicting pauses and stops, single and bulk reads and a cold restart. Reuse the #13 regression examples with fictional data. Historical guesses must never move a receipt to a new message. Review legacy changes separately from new message creation.
+
+### 2d · P1 · Deliver Inbox 2.0 in independent changes
 
 An operator coming back to the Mac should be able to tell what finished, what needs attention and what to do next, even with all services disconnected. Keep one dashboard per profile and use the existing private history. Preserve the installed inbox and all recovery, reply and approval safeguards.
 
-### What we observed
+#### What we observed
 
 The installed inbox preserved earlier batches and both profiles delivered generic notifications. In an isolated desktop and 390 px mobile review, a 15-message thread had 16 read buttons. Long revisions pushed the conversation down the screen. Reviewed, blocked and waiting runs all led with “Issue limit reached.” A port alone required memorizing the project mapping. Opening local history without service access required a temporary server.
 
-### Delivery order
+#### Delivery order
 
-| Priority | GitHub issue | What must work |
+Treat the existing dashboard prototype as reference material. Start with offline viewing against the installed history reader. Review each row separately, with its own tests and rollback instructions. Keep historical migration out of the UI changes. The existing issue links identify scope only.
+
+| Priority | Feature | What must work |
 |---|---|---|
 | P1 | [1 · Offline dashboard](https://github.com/RobMKR/automated-development/issues/1) | One documented `npm start -- --profile NAME --offline` command opens Inbox on loopback. No remote reads, account checks, target access, recovery, worker launches or notification delivery. The server permits local history, read receipts and private alert preferences only. Clarifications remain visible. |
 | P1 | [2 · Conversations and unread controls](https://github.com/RobMKR/automated-development/issues/2) | Compact, accessible threads name Sol, Astra, coordinator or operator when known. Show meaningful safe summaries, distinct outcomes and expandable details. Preserve search, drafts and keyboard focus. Include an unread filter and explicit bulk read across pages that leaves concurrent arrivals unread and questions pending. |
 | P1 | [3 · Run outcomes and navigation](https://github.com/RobMKR/automated-development/issues/3) | Lead with the outcome, explain blockers and the next safe action, then show the stop condition. Link runs and threads in both directions. Distinguish a review from human acceptance or installation. Include elapsed time and observed weekly allowance change in percentage points when trustworthy. Never infer a bill or per-run cost from a shared account. |
 | P1 | [4 · Project names in alerts](https://github.com/RobMKR/automated-development/issues/4) | Use an optional short, locally configured name for each profile, with port fallback. Preserve existing fingerprints, preferences and read receipts. Keep lock-screen text generic. No notification on reading historical events. |
+| P1 | Local progress dashboard | Show active time separately from paused time, commits, completed features, remaining work, reviews used and remaining, blockers and the next decision. Distinguish built, tested, independently approved and installed. A resumed run must count once. Opening this view starts no work. |
 
 ### Supervised release criteria
 
-- Use the public issues for product scope and a separate local task for execution. GitHub numbers and private issue numbers are independent. Never copy private screenshots, prompts, profiles, logs or reports into public issues. Keep code local and use a 30% weekly reserve for this milestone.
+- Keep work, evidence and issue tracking local. GitHub numbers and private issue numbers are independent. No GitHub, Slack or Projects activity. Preserve the 30% weekly reserve for any separately authorized run.
 - Before each workflow start, obtain the operator's go-ahead. Run Sol, isolated unit and Git tests, headless Chromium and independent Astra review against each candidate. Keep installation a separate step. Never replace a live coordinator or silently activate an unreviewed change.
 - Compare before and after screenshots with fictional data at desktop and phone widths. Check keyboard navigation, focus during refresh, reduced motion, empty and mixed states, independent unread and pending counts, profile isolation, reconnect, denied notification delivery and the offline API allowlist. Retain evidence locally.
 - Record the reviewed revision and its test evidence. On installation reconcile the actual local commit with the approved revision and the self-development baseline. Keep GitHub publication separate.
@@ -165,6 +201,8 @@ The clearest architectural split is between deciding what may happen next and re
 
 ### B2. Coordinate shared credit use and bound repeated work
 
+**Priority change.** Milestone 2a moves the review stop and cumulative change budget to P0. Shared-account scheduling remains here at P1.
+
 **Why.** `budget-monitor.mjs:9–24,90–126` correctly fails closed on invalid weekly usage and enforces the battery floor. Each process independently samples the same allowance, normally every 30 seconds. Two profiles can spend against the same reading. `workflow.mjs:254–288,448–513` resets three test fixes on each change request. At three review rounds this allows nine test fixes, two review fixes, one implementation, one triage and three reviews, **16 agent invocations** before extra main updates or interruptions. Updates have no separate count limit.
 
 **Change.** Start with one concurrent agent stage per shared account and a fresh reading before each admission. Track account window and reset time, sample age, active reservations and per-run invocation, retry, update and elapsed-time caps. Persist counts through recovery. Make the three-fix policy explicit per review round and add a total per-issue cap. Show observed account changes separately from attributed usage. Never promise exact spend from delayed percentages.
@@ -185,7 +223,7 @@ The clearest architectural split is between deciding what may happen next and re
 
 ### B4. Make local questions, handoffs and health durable in the dashboard
 
-**Pilot status.** Local issue 4 superseded the earlier retry candidates. The first inbox, clarification requeue and opt-in alerts are installed. Milestone 2 addresses usability and offline access. The remaining health and integration work stays on the roadmap.
+**Pilot status.** Local issue 4 superseded the earlier retry candidates. The first inbox, clarification requeue and opt-in alerts are installed. Milestones 2b and 2c move stable IDs and legacy compatibility to P0. The offline dashboard and operator progress view follow in 2d. Broader health and integration work stays here.
 
 **First self-development product issue — A local inbox without Slack.** Make the private message history the source of truth for each profile. Record pickups, stage changes, test outcomes, findings, clarification requests, replies, blockers, stops, handoffs and batch summaries even with the dashboard closed. Group by issue across runs, with a separate run summary view. Import existing safe history from archived reports where possible. Show unread and needs-action counts independently. Marking a question read does not resolve it.
 
@@ -273,7 +311,7 @@ Persist messages through the runner's checkpoint path with stable event IDs. Pro
 
 ## Recommended sequence and release gates
 
-1. **Inbox 2.0 next** — Build on the installed milestone 1 pilot. Use the four linked issues and the supervised release criteria above. Keep activation and publication separate.
+1. **Milestone 2** — Keep #14 on hold. First stop repeated reviews across linked work (2a), then assign stable IDs to new messages (2b) and isolate legacy imports (2c). Review offline viewing, conversations, run outcomes, named alerts and progress reporting separately (2d). Follow the supervised release criteria above.
 2. **Local release gate** — Complete A1–A5 and B1–B5. Run two synthetic profiles through repeated interruption, pause, budget exhaustion, main advances, conflicts, clarification and recovery. Require zero unintended writes, zero cross-profile data exposure, zero duplicate commits or handoffs from recovery, bounded agent calls and a visible next action for every unresolved issue. Confirm Docker and UI behavior in disposable environments before an authorized supervised pilot.
 3. **Direct release gate** — Keep disabled for the current projects. Require the local gate, A6 for merging, B6 for enabled integrations and C3 where an App is mandatory. Exercise remote races and denied permissions with fakes first. Only after explicit authorization validate in a dedicated test repository and workspace. Require distinct evidence for publishing and merging.
 4. **Every change** — Add a focused regression, update operator documentation and run affected offline suites. Preserve existing workers and resumable evidence. Report observed results, unsupported cases and rollback steps before activating a release.

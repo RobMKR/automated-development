@@ -51,6 +51,8 @@ Direct delivery uses local checks and GitHub mergeability. It does not wait for 
 
 ## Operating a batch
 
+Sol uses **High** reasoning effort for implementation, fixes and read-only rechecks after branch updates. Astra uses **Medium** for issue assessment and code review. The configured time and credit limits still apply.
+
 Queue items by hand or sort by priority and creation date. Use **Apply to queue** to persist picker ordering. Dragging respects dependencies. Each pick reads GitHub again. One workflow runs per target state directory. Avoid overlapping runs on the same checkout. All processes using the same Codex account share its usage allowance.
 
 Pause at a stage boundary, stop after an issue, or stop immediately and preserve a checkpoint. Resume verifies saved work before continuing. Allow up to three Sol test fixes before Astra review. Review changes require another passing run and fresh approval. Time, battery and remaining usage limits apply throughout. AC power bypasses the battery floor. Usage readings may lag, so leave a buffer.

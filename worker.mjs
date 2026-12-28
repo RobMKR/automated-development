@@ -35,6 +35,11 @@ const stages = {
   ],
 };
 
+export function modelArgs(stage, models) {
+  const [role] = stages[stage];
+  return ['--model', models[role], '--effort', role === 'Sol' ? 'high' : 'medium'];
+}
+
 // Only publish fixed labels and repository-relative paths from structured file edits.
 // Commands, output, prompts and reasoning stay out of the activity feed.
 export function activity(line, cwd, files = []) {
@@ -191,10 +196,7 @@ export async function worker(stage, context, { models, signal, minutes, cwd, ref
         'approval_policy="never"',
         '-c',
         'sandbox_workspace_write.network_access=false',
-        '--model',
-        models[role],
-        '--effort',
-        'medium',
+        ...modelArgs(stage, models),
         '--output-schema',
         schema,
         '--output-last-message',

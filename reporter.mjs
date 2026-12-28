@@ -1,3 +1,4 @@
+import { archiveName, archivePattern } from './message-ids.mjs';
 import { settings, stateDir } from './settings.mjs';
 import {
   readdirSync,
@@ -125,16 +126,19 @@ export function acquire(control, current = () => undefined) {
     }
   };
 }
-export function persist(report) {
-  const temp = file + '.' + process.pid;
-  writeFileSync(temp, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
-  renameSync(temp, file);
-  if (report.finished)
-    writeFileSync(
-      join(home, report.started.replaceAll(':', '-') + '.json'),
-      JSON.stringify(report, null, 2) + '\n',
-      { flag: 'wx', mode: 0o600 },
-    );
+export function persist(report, dir = home) {
+  const target = join(dir, 'latest.json');
+  const temp = target + '.' + process.pid;
+  const snapshot = JSON.stringify(report, null, 2) + '\n';
+  writeFileSync(temp, snapshot, { mode: 0o600 });
+  renameSync(temp, target);
+  if (!report.finished) return;
+  const archive = join(dir, archiveName(report));
+  try {
+    writeFileSync(archive, snapshot, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !report.runId || readFileSync(archive, 'utf8') !== snapshot) throw error;
+  }
 }
 export function latest() {
   return JSON.parse(readFileSync(file, 'utf8'));
@@ -145,7 +149,7 @@ export function pausedAttempts(numbers, dir = home, legacyOnly = false, acceptRe
   const attempts = new Map();
   if (!pending.size || !existsSync(dir)) return attempts;
   const archives = readdirSync(dir)
-    .filter((name) => /^\d{4}-\d{2}-\d{2}T[\d.-]+Z\.json$/.test(name))
+    .filter((name) => archivePattern.test(name))
     .sort()
     .reverse();
   for (const name of ['latest.json', ...archives]) {

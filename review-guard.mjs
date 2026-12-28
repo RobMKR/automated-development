@@ -2,6 +2,7 @@
 // session, but never the change identity or the cost of previous dispatches.
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { archivePattern } from './message-ids.mjs';
 import { fingerprint } from './settings.mjs';
 import { architectureReview, localReport, readPrivateRecord } from './inbox.mjs';
 import { check, cleanReport } from './github.mjs';
@@ -13,7 +14,7 @@ function previousChange(dir, issue) {
   // Each successor carries the whole chain, so even a second successor
   // pointing to the original issue sees the most recent budget.
   const entries = readdirSync(dir);
-  const files = entries.filter((name) => /^\d{4}-\d\d-\d\dT[\d.-]+Z\.json$/.test(name));
+  const files = entries.filter((name) => archivePattern.test(name));
   files.sort();
   if (entries.includes('latest.json')) files.push('latest.json');
   for (const name of files.reverse()) {

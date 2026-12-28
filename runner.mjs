@@ -1,3 +1,4 @@
+import { identified, newLocalRun } from './message-ids.mjs';
 import { architectureReview, localInbox, localSave } from './inbox.mjs';
 import { client } from './local-queue.mjs';
 import { settings, fingerprint } from './settings.mjs';
@@ -143,7 +144,7 @@ export async function work(
           };
         report.items.push(item);
       }
-      save();
+      save([], { restoring: recovering });
       // The durable checkpoint now owns recovery, even if the process exits before Sol starts.
       if (item.stage === 'claim' && item.checkpoint?.prior?.rebased) consumePin(item.number, item.head);
       let verified = !recovering;
@@ -203,15 +204,23 @@ export async function work(
 }
 
 export function reportSaver(report, checkpoint, onStage) {
+  const stable = identified(report);
   const stage = (item) => item && '#' + item.number + ' ' + item.stage + ' ' + item.status;
   let last = stage(report?.items.at(-1));
-  return function save(files = [], { completedChecks = false, restored = false } = {}) {
+  return function save(files = [], {
+    completedChecks = false, restored = false, restoring = false, beginExecution = false,
+  } = {}) {
     const item = report.items.at(-1);
+    if (stable && item) item.attemptId ??= crypto.randomUUID();
     // Record the outcome as soon as checks complete. A main update clears
     // the verification evidence before saving the next stage.
     const prior = report.events?.at(-1);
     if (completedChecks && item?.ci && prior?.stage === 'local' && prior.status === 'running' &&
         prior.number === item.number && item.ci.head === item.head) {
+      if (stable) {
+        check(prior.attemptId === item.attemptId && prior.head === item.head, 'Check result has a different owner');
+        prior.resultId ??= crypto.randomUUID();
+      }
       prior.result =
         item.ci.state === 'passed'
           ? 'Local checks passed'
@@ -224,10 +233,16 @@ export function reportSaver(report, checkpoint, onStage) {
     const message = stage(item);
     // Inserting the stopped draft restores its baseline. Work reports the
     // transition to running after the first durable checkpoint.
-    if (restored) last = message;
-    if (message && last !== message) {
+    if (restored || (stable && restoring)) last = message;
+    // Re-entering an execution is a retry even when its stage and clock
+    // match. Heartbeats and repeated saves only enrich the original event.
+    const retry = stable && item && (prior?.attemptId !== item.attemptId ||
+      (beginExecution && (prior.status !== 'running' || prior.executing || prior.head !== item.head)));
+    let event;
+    if (message && (last !== message || retry)) {
       last = message;
-      (report.events ??= []).push({
+      event = {
+        ...(stable && { attemptId: item.attemptId, messageId: crypto.randomUUID(), head: item.head }),
         time: new Date().toISOString(),
         number: item.number,
         stage: item.stage,
@@ -235,11 +250,17 @@ export function reportSaver(report, checkpoint, onStage) {
         round: item.round,
         reviewRound: item.reviewRound,
         testFix: item.testFix,
-      });
-      onStage(message, report.events.at(-1), item);
+      };
+      (report.events ??= []).push(event);
+      if (!stable) onStage(message, event, item);
     }
-    recordActivity(report.events?.at(-1), item, files);
-    checkpoint();
+    if (stable && beginExecution) report.events.at(-1).executing = true;
+    if (!stable || (!report.finished && report.events?.at(-1)?.status === item?.status))
+      recordActivity(report.events?.at(-1), item, files);
+    if (stable) {
+      checkpoint(event);
+      if (event) onStage(message, event, item);
+    } else checkpoint();
   };
 }
 
@@ -255,6 +276,7 @@ export function checkLaunch(mode, prior, selfDevelopment = settings.selfDevelopm
   if (prior && !prior.finished) {
     check(prior.protocol === protocol, 'Incompatible checkpoint. Inspect the saved run.');
     check(prior.binding === fingerprint, 'Restore the saved profile before resuming');
+    identified(prior);
     check(mode === 'resume' || mode === 'recover', 'Resume the saved run first');
   }
 }
@@ -291,6 +313,7 @@ async function main(config) {
         check(config.mode === 'run' || config.mode === 'resume-issue', 'No interrupted run');
         report = {
           binding: fingerprint,
+          ...(localInbox && newLocalRun()),
           protocol,
           session: crypto.randomUUID(),
           started: new Date().toISOString(),

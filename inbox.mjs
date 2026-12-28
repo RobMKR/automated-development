@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fingerprint, fixture, settings, stateDir } from './settings.mjs';
 import { check } from './github.mjs';
 import { issueOrder } from './issue-order.mjs';
+import { archiveName, archivePattern, checkpointMessages, identified, validId } from './message-ids.mjs';
 
 export const localInbox = settings.delivery === 'local' && !settings.slack;
 const digest = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -123,6 +124,25 @@ function notify(message, title) {
 // A saved cursor consumes the attempt even on denial or process death.
 // Seed it from the checkpoint on resume, never from imported history.
 export function localSave(report, persist, dir = stateDir, send = notify) {
+  const deliver = (alerts) => {
+    if (!alerts.length || !enabled(dir)) return;
+    for (const message of alerts) {
+      try {
+        Promise.resolve(send(message, 'Automation · Port ' + settings.port)).catch(() => {});
+      } catch {
+        // Delivery is optional. The checkpoint already owns this event.
+      }
+    }
+  };
+  if (identified(report)) {
+    // Only a transition created by the live saver can request a notification.
+    // Loading history, even out of order, never enqueues a delivery.
+    return (event) => {
+      const alerts = checkpointMessages(report, event);
+      persist(report);
+      deliver(alerts);
+    };
+  }
   let cursor = report.events?.length ?? 0;
   let suspended = report.suspended;
   let finished = report.finished;
@@ -158,15 +178,7 @@ export function localSave(report, persist, dir = stateDir, send = notify) {
     cursor = events.length;
     suspended = report.suspended;
     finished = report.finished;
-    if (alerts.length && enabled(dir)) {
-      for (const message of alerts) {
-        try {
-          Promise.resolve(send(message, 'Automation · Port ' + settings.port)).catch(() => {});
-        } catch {
-          // Delivery is optional. The checkpoint already owns this event.
-        }
-      }
-    }
+    deliver(alerts);
   };
 }
 
@@ -200,8 +212,7 @@ function checkOutcome(events, index) {
   return event.result;
 }
 
-function project(report, add) {
-  if (!localReport(report)) return;
+function projectLegacy(report, add) {
   const { started, items, events = [] } = report;
   if (!date(started) || !Array.isArray(events) || !Array.isArray(report.interruptions ?? []) ||
       (report.finished && !date(report.finished))) return;
@@ -261,21 +272,87 @@ function project(report, add) {
     else batch(['interrupt', index], stop.time, text);
   }
   if (date(report.finished)) {
-    const count = (state) => items.filter((i) => i.status === state).length;
-    batch('summary', report.finished, stopLabel(report.stop) + ' · ' + items.length + ' attempted · ' +
-      (count('reviewed') + count('human-review')) + ' reviewed · ' + count('needs-input') +
-      ' questions · ' + count('blocked') + ' blocked');
+    batch('summary', report.finished, summaryText(report));
   } else if (report.suspended && !report.interruptions?.length) {
     batch('suspended', started, report.suspended === 'paused' ? 'Run paused' : 'Run stopped');
   }
 }
 
+function summaryText({ items, stop }) {
+  const count = (state) => items.filter((i) => i.status === state).length;
+  return stopLabel(stop) + ' · ' + items.length + ' attempted · ' +
+    (count('reviewed') + count('human-review')) + ' reviewed · ' + count('needs-input') +
+    ' questions · ' + count('blocked') + ' blocked';
+}
+
+// The dashboard uses an opaque, owner-bound ID for paging, selection and
+// receipts. The separate source key detects an ID reused by two owners.
+function emit(add, id, owner, fields) {
+  if (!validId(id) || !date(fields.time)) return;
+  const source = digest(fingerprint, 'v1', id);
+  add({ source, id: digest(source, owner), ...fields, time: new Date(fields.time).toISOString() });
+}
+
+function projectIdentified(report, add) {
+  const { items, events = [], runId } = report;
+  const attempts = new Map();
+  for (const item of items) {
+    if (!validId(item.attemptId) || attempts.has(item.attemptId)) throw Error('Invalid attempt');
+    attempts.set(item.attemptId, item);
+  }
+  const publish = (item, id, kind, time, text, extra) => {
+    const owner = [runId, item?.attemptId, item?.number, kind];
+    const issue = item && { number: item.number, title: prose(item.title) || 'Local issue' };
+    emit(add, id, owner, { ...issue, time, text, ...extra });
+  };
+  for (const event of events) {
+    const item = attempts.get(event.attemptId);
+    if (!item || item.number !== event.number) continue;
+    const { stage, status, time, messageId, result, resultId } = event;
+    if (status === 'running' && stages.has(stage)) {
+      publish(item, messageId, ['stage', stage, safeHead(event.head)], time, stages.get(stage));
+      if (stage === 'local' && results.has(result) && validId(messageId))
+        publish(item, resultId, ['result', messageId, safeHead(event.head)], time, result);
+    } else if (['blocked', 'stopped', 'paused'].includes(status)) {
+      publish(item, messageId, status, time, 'Work ' + status);
+    } else if (['reviewed', 'human-review'].includes(status)) {
+      const title = status === 'reviewed' ? 'Reviewed locally' : 'Human review required';
+      publish(item, messageId, [status, safeHead(event.head)], time, title +
+        [safeBranch(item), safeHead(event.head)].filter(Boolean).map((v) => ' · ' + v).join(''));
+    }
+  }
+  for (const item of items) {
+    const { number, reply } = item;
+    if (reply?.binding === fingerprint && reply.number === number && timestamp(reply.time))
+      addReply(add, number, reply, prose(item.title) || 'Local issue');
+    for (const h of item.handoffs ?? []) {
+      const view = handoffView(item, h);
+      if (!view) continue;
+      const question = view.kind === 'NEEDS_CLARIFICATION';
+      const pending = question && item.status === 'needs-input' && item.stage === 'triage' &&
+        !item.head && !item.checkpoint && h === item.handoffs.at(-1);
+      publish(item, h.messageId, ['handoff', view.kind, safeHead(h.head)], h.time, view.text, {
+        clarification: question, key: pending ? questionKey(item) : undefined, answerable: !!view.summary,
+      });
+    }
+  }
+  for (const entry of report.interruptions ?? []) {
+    const item = attempts.get(entry.attemptId);
+    if ((entry.attemptId !== undefined && !item) || item?.number !== entry.number ||
+        !['paused', 'stopped'].includes(entry.mode)) continue;
+    publish(item, entry.messageId, entry.mode, entry.time, (item ? 'Work ' : 'Run ') + entry.mode);
+  }
+  if (report.finished) publish(undefined, report.summaryId, 'summary', report.finished, summaryText(report));
+}
+
 function addReply(add, number, reply, title) {
   if (typeof reply.question !== 'string' || !/^[a-f0-9]{64}$/.test(reply.question)) return;
-  add({
-    number, title, id: digest(fingerprint, number, reply.question), time: reply.time,
-    text: 'Private reply · ' + (prose(reply.answer) || 'Saved for triage'),
-  });
+  const fields = { number, title, time: reply.time, text: 'Private reply · ' + (prose(reply.answer) || 'Saved for triage') };
+  // A reply belongs to the question. Its queue record and the next run can
+  // coexist, and neither the next run nor its attempt owns a second message.
+  if (reply.messageVersion === 1) emit(add, reply.messageId, ['reply', number, reply.question], fields);
+  else if (reply.messageVersion === undefined && reply.messageId === undefined)
+    add({ ...fields, id: digest(fingerprint, number, reply.question) });
 }
 
 // Cache only safe projections, scoped to one dashboard. Validate file identity
@@ -289,7 +366,7 @@ export function historyReader(dir = stateDir, load = read) {
     if (version && snapshot?.version === version) return snapshot;
     const files = readdirSync(dir).sort();
     const records = files.filter((file) =>
-      /^(?:\d{4}-\d\d-\d\dT[\d.-]+Z|latest|issue-[1-9]\d*|reply-[a-f0-9]{64})\.json$/.test(file));
+      archivePattern.test(file) || /^(?:latest|issue-[1-9]\d*|reply-[a-f0-9]{64})\.json$/.test(file));
     const present = new Set(files);
     let changed = !snapshot;
     for (const file of cache.keys()) {
@@ -323,8 +400,11 @@ export function historyReader(dir = stateDir, load = read) {
             if (reply?.binding === fingerprint && issueNumber(reply.number) && timestamp(reply.time) &&
                 (number === reply.number || file === 'reply-' + reply.question + '.json'))
               addReply(add, reply.number, reply, 'Local issue');
-          } else if (file === 'latest.json' || record.started.replaceAll(':', '-') + '.json' === file) {
-            project(record, add);
+          } else if (localReport(record) && date(record.started) &&
+              (file === 'latest.json' || archiveName(record) === file ||
+               file === record.started.replaceAll(':', '-') + '.json')) {
+            if (identified(record)) projectIdentified(record, add);
+            else projectLegacy(record, add);
           }
         } catch {
           // Cache a damaged record as empty until it changes.
@@ -352,11 +432,24 @@ export function inbox(dir = stateDir) {
 function assemble(cache, records, seen, alerts, receipts) {
   const messages = new Map();
   const queue = new Map();
+  const owners = new Map();
   for (const file of records) {
     const entry = cache.get(file);
     if (!entry) continue;
     if (entry.queue) queue.set(entry.queue.number, entry.queue);
-    for (const message of entry.messages) messages.set(message.id, message);
+    for (const { source, ...message } of entry.messages) {
+      if (source) {
+        // An archive and checkpoint may enrich the same message. Quarantine
+        // both copies if their immutable ownership disagrees.
+        if (owners.has(source) && owners.get(source) !== message.id) {
+          messages.delete(owners.get(source));
+          owners.set(source, null);
+          continue;
+        }
+        owners.set(source, message.id);
+      }
+      messages.set(message.id, message);
+    }
   }
   // Every source appends in checkpoint order. Reverse ties for old handoffs
   // that only have the timestamp of their surrounding stage.
@@ -407,7 +500,8 @@ export function updateInbox(op, data, dir = stateDir, history = historyReader(di
   check(op === 'read' && Array.isArray(data.ids) && data.ids.length && data.ids.length <= 25,
     'Expected displayed messages');
   const known = history().positions;
-  check(data.ids.every((id) => known.has(id)), 'Unknown message');
+  check(new Set(data.ids).size === data.ids.length, 'Unknown message');
+  for (const id of data.ids) check(typeof id === 'string' && known.has(id), 'Unknown message');
   for (const id of data.ids) write(join(dir, 'read-' + id), true);
 }
 
@@ -483,7 +577,9 @@ export function publicReport(report) {
     initialPercent: numeric(report.initialPercent), remainingPercent: numeric(report.remainingPercent),
     events: (report.events ?? []).filter((e) => issueNumber(e?.number) && timestamp(e.time)).map((e, index, events) => ({
       time: e.time, number: e.number, stage: stageName(e.stage), status: statusName(e.status),
-      heartbeat: date(e.heartbeat), result: checkOutcome(events, index),
+      heartbeat: date(e.heartbeat), result: report.messageVersion === 1
+        ? (validId(e.resultId) && results.has(e.result) ? e.result : undefined)
+        : checkOutcome(events, index),
       round: numeric(e.round), reviewRound: numeric(e.reviewRound), testFix: numeric(e.testFix),
       actions: (Array.isArray(e.actions) ? e.actions : []).filter((a) => timestamp(a?.time) && activityLabel(a.label)).slice(-8)
         .map((a) => ({

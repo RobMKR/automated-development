@@ -9,7 +9,9 @@ import { issueView, editQueue } from './dashboard.mjs';
 import { work, reportSaver } from './runner.mjs';
 import { processIssue } from './workflow.mjs';
 import { options } from './options.mjs';
-import { architectureReview, publicReport } from './inbox.mjs';
+import { newLocalRun } from './message-ids.mjs';
+import { persist } from './reporter.mjs';
+import { architectureReview, localSave, publicReport } from './inbox.mjs';
 import { limits, openGuard } from './review-guard.mjs';
 
 const finding = (scenario) => ({ criterion: 'receipts', scenario, evidence: 'Private reproduction ' + scenario });
@@ -20,7 +22,7 @@ const usage = {
   power: async () => ({ onAC: true, battery: 95 }),
 };
 
-function fixture(t, reviews, checks = []) {
+function fixture(t, reviews, checks = [], stable = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'review-guard-')));
   const dir = join(root, 'state');
   mkdirSync(dir);
@@ -75,10 +77,13 @@ function fixture(t, reviews, checks = []) {
   };
   let sequence = Date.now();
   const fresh = () => ({
-    binding: fingerprint, started: new Date(sequence++).toISOString(), session: crypto.randomUUID(),
+    ...(stable && newLocalRun()), binding: fingerprint, started: new Date(sequence++).toISOString(),
+    session: crypto.randomUUID(),
     items: [], events: [], skipped: [], config, deadline: Date.now() + 60000,
   });
-  const saver = (report) => reportSaver(report, () => writeFileSync(latest, JSON.stringify(report)), () => {});
+  const saver = (report) => reportSaver(report, stable
+    ? localSave(report, (r) => persist(r, dir), dir)
+    : () => writeFileSync(latest, JSON.stringify(report)), () => {});
   async function queue(number, continues) {
     writeFileSync(join(root, 'issues', number + '.json'), JSON.stringify({ title: 'Receipt tests', body: 'Test', continues }));
     await gh.setState(number, 'ready', null);
@@ -91,7 +96,7 @@ function fixture(t, reviews, checks = []) {
     });
     report.finished = new Date().toISOString();
     save();
-    writeFileSync(join(dir, report.started.replaceAll(':', '-') + '.json'), JSON.stringify(report));
+    if (!stable) writeFileSync(join(dir, report.started.replaceAll(':', '-') + '.json'), JSON.stringify(report));
     return report;
   }
   async function step(report, boundary) {
@@ -137,8 +142,8 @@ test('a ten-round local replay stops at three requests even with unrelated new f
   assert.deepEqual(f.load().items[0].reviewGuard, g);
 });
 
-test('stricter configured rounds take priority and a linked retry launches no workers', async (t) => {
-  const f = fixture(t, ['restore', 'pass']);
+for (const stable of [false, true]) test('a stricter cap blocks a linked retry, stable=' + stable, async (t) => {
+  const f = fixture(t, ['restore', 'pass'], [], stable);
   f.config.maxRounds = 1;
   await f.queue(1);
   const [first] = (await f.run()).items;

@@ -12,6 +12,7 @@ import { stoppedReview } from './resume-issue.mjs';
 import { controlStatus, protocol, resumeReport } from './run-controls.mjs';
 import { options } from './options.mjs';
 import { claimWriter } from './reporter.mjs';
+import { newLocalRun } from './message-ids.mjs';
 import { historyReader, inbox, inboxPage, localSave, publicReport, prose, updateInbox } from './inbox.mjs';
 
 const start = '2026-01-10T10:00:00.000Z';
@@ -344,7 +345,7 @@ test('alerts are opt-in and consume only new checkpoint events even across denia
 const firstLine = 'Should matching be case sensitive?';
 const privateTail = 'Private report\n/Users/fictional/path\nstderr tail';
 
-async function pending(t, file, question = firstLine, interrupt = false) {
+async function pending(t, file, question = firstLine, interrupt = false, stable = false) {
   if (file) {
     const strict = settings.strict;
     t.after(() => { settings.strict = strict; });
@@ -369,12 +370,14 @@ async function pending(t, file, question = firstLine, interrupt = false) {
   const inventory = cached(1000, () => gh.issues());
   await gh.setState(1, 'ready', null);
   const report = batch();
+  if (stable) Object.assign(report, newLocalRun(), { session: crypto.randomUUID() });
   const current = item();
   report.items.push(current);
   const contexts = [];
   const ctx = {
     gh, config: {}, workspace: { create(i) { i.base = 'a'.repeat(40); } },
-    save() { store(dir, report); },
+    save: stable ? reportSaver(report, localSave(report, (r) => store(dir, r), dir), () => {})
+      : () => store(dir, report),
     refresh() {},
     worker(stage, data) {
       assert.equal(stage, 'triage');
@@ -456,8 +459,8 @@ test('local status filters edit filenames and exposes only known check progress'
   }
 });
 
-for (const failFirst of [false, true]) {
-  test('pause and resume record one outcome per check execution, failFirst=' + failFirst, async (t) => {
+for (const stable of [false, true]) for (const failFirst of [false, true]) {
+  test('pause and resume record one outcome per check execution, stable=' + stable + ', failFirst=' + failFirst, async (t) => {
     const dir = isolated(t);
     const gh = new LocalQueue(undefined, dir);
     gh.issue = async (n) => gh.project(n === 1
@@ -467,7 +470,8 @@ for (const failFirst of [false, true]) {
     gh.comments = gh.list = async () => [];
     await gh.setState(1, 'ready', null);
     const config = options(['--issues', '1', '--draft-only']);
-    let report = { ...batch(), config, protocol, session: crypto.randomUUID(), deadline: Date.now() + 60000 };
+    let report = { ...batch(), ...(stable && newLocalRun()), config, protocol,
+      session: crypto.randomUUID(), deadline: Date.now() + 60000 };
     const checks = [];
     const workspace = {
       create(target) { target.base = 'a'.repeat(40); },
@@ -520,6 +524,7 @@ for (const failFirst of [false, true]) {
     const before = messages();
     assert.deepEqual(before.filter((m) => expected.includes(m.text)).map((m) => m.text).sort(), expected.sort());
     assert.equal(before.filter((m) => m.text === 'Work paused').length, 1);
+    if (stable) assert.equal(before.filter((m) => m.text === 'Running local checks').length, checks.length);
     store(dir, report, true);
     assert.deepEqual(messages(), before);
     store(dir, batch(later));
@@ -727,6 +732,35 @@ for (const file of [true, false]) {
     assert.equal(inbox(dir).messages.filter((m) => m.action).length, 1);
     await submit();
     assert.equal(inbox(dir).messages.filter((m) => m.text.includes(data.answer)).length, 1);
+  });
+
+  test('a saved question and reply keep distinct permanent IDs through recovery and claim, file=' + file, async (t) => {
+    const { dir, report, gh, message, submit, contexts } = await pending(t, file, firstLine, true, true);
+    assert.equal(contexts.length, 1);
+    assert.equal(report.items[0].handoffs.length, 1);
+    const source = report.items[0].handoffs[0].messageId;
+    assert.ok(source);
+    updateInbox('read', { ids: [message.id] }, dir);
+    assert.equal(inbox(dir).pending, 1);
+    assert.equal(inbox(dir).messages.find((m) => m.action).unread, false);
+    await submit();
+    const reply = gh.record(1).reply;
+    assert.ok(reply.messageId && source !== reply.messageId);
+    const saved = inbox(dir).messages.find((m) => m.text.startsWith('Private reply'));
+    assert.ok(saved.unread && saved.id !== message.id);
+    assert.equal(inbox(dir).pending, 0);
+    updateInbox('read', { ids: [saved.id] }, dir);
+    store(dir, report, true);
+    const next = { ...batch(later), ...newLocalRun(), session: crypto.randomUUID() };
+    const save = reportSaver(next, localSave(next, (r) => store(dir, r), dir), () => {});
+    next.items.push({ ...item(), reply });
+    save();
+    for (const stage of ['ready', 'running']) {
+      if (stage === 'running') await gh.setState(1, 'running', 'ready');
+      const replies = inbox(dir).messages.filter((m) => m.text.startsWith('Private reply'));
+      assert.deepEqual(replies, [{ ...saved, title: task.title, unread: false }]);
+    }
+    assert.equal(inbox(dir).messages.filter((m) => m.id === message.id).length, 1);
   });
 
   test('a copied checkpoint cannot borrow reply authority from a matching archive, file=' + file, async (t) => {

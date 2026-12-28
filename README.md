@@ -232,6 +232,12 @@ Reports and locks live in a private per-target directory under `~/.automated-dev
 
 ### Private Inbox
 
+New local Inbox runs use version 1 message IDs. The runner saves each ID along with its source before attempting a notification. A run retains its ID when resumed, even though the control session changes. Each issue attempt has its own ID. Stage starts and results have separate receipts. New attempts, retries and revisions start unread, even when the clock and text match. Restoring earlier events or moving a reply from the queue into a report preserves its read state.
+
+The dashboard checks the entire selection against current history before marking anything read. Messages arriving during selection remain unread. If two copies disagree on who owns an ID, Inbox withholds the conflicting copies. Keep the private reports intact for inspection. Reading a question leaves it pending until the queue changes.
+
+New dated archives include the run ID after the timestamp so runs started at the same instant can coexist. Existing reports and receipts stay in place. Runs already in progress without IDs continue using the older format. An older coordinator cannot read the new archive filenames after rollback.
+
 When importing older reports, Inbox and Activity collapse repeated copies of the same check outcome across pause and resume. The original result keeps its read receipt even if the runner advanced the fix counters before pausing. A new check after a fix, an update or in a new round gets its own entry.
 
 Local delivery profiles without Slack have an **Inbox** on the loopback dashboard. Both GitHub-backed local queues and local issue files use the same view. **Issues** groups messages across batches. Search by title, number or displayed text. Opening a search result shows matching messages, even deep in a thread. Clear the search to see the full conversation. **Runs** shows batch outcomes separately. **Activity** and **Needs input** still show the latest run and current queue. Use **Mark read** for one entry or **Mark displayed read** for the visible page. The dashboard loads 200 entries at a time. Use **Load earlier history** to extend the search window. Unread and pending counts include earlier pages. Read receipts belong to the profile. A new arrival stays unread, and the question stays open until the queue changes.

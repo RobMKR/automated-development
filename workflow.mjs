@@ -260,7 +260,7 @@ export async function processIssue(item, issue, ctx) {
   const ask = async (stage, extra = {}) => {
     item.stage = stage;
     item.activity = null;
-    save();
+    save([], { beginExecution: true });
     await scope();
     if (item.reply && stage === 'triage') await related();
     // Reserve the invocation in the checkpoint before starting any process.
@@ -510,7 +510,7 @@ export async function processIssue(item, issue, ctx) {
         if (await updateIfNeeded()) break;
         item.stage = 'local';
         item.ci = undefined;
-        save();
+        save([], { beginExecution: true });
         item.ci = await workspace.test(item, config.checkMinutes, (activity) => {
           item.activity = activity;
           item.lastActivity = new Date().toISOString();

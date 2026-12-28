@@ -79,7 +79,7 @@ export class LocalQueue extends Github {
         await transition.verify(current);
         const pending = this.record(n);
         check(pending.state === expected && pending.question === transition.reply.question, 'Question changed');
-        record.reply = transition.reply;
+        record.reply = { ...transition.reply, messageVersion: 1, messageId: crypto.randomUUID() };
       }
       const temp = path + '.' + crypto.randomUUID();
       writeFileSync(temp, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
@@ -101,6 +101,7 @@ export class LocalQueue extends Github {
     if (recovering && last?.local && last.head === item.head && last.body === body) return last.url;
     const ref = 'local-' + (item.handoffs.length + 1);
     item.handoffs.push({
+      ...(item.attemptId && { messageId: crypto.randomUUID() }),
       local: true,
       time: new Date().toISOString(),
       n: item.number,

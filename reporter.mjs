@@ -171,7 +171,7 @@ export function latest() {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 // A newer batch may have replaced latest.json since an issue was paused.
-export function pausedAttempts(numbers, dir = home, legacyOnly = false, acceptReport = () => true) {
+export function pausedAttempts(numbers, dir = home, legacyOnly = false, acceptReport = () => true, tiedAttempt) {
   const pending = new Set(numbers);
   const attempts = new Map();
   if (!pending.size || !existsSync(dir)) return attempts;
@@ -179,14 +179,28 @@ export function pausedAttempts(numbers, dir = home, legacyOnly = false, acceptRe
     .filter((name) => archivePattern.test(name))
     .sort()
     .reverse();
+  // Only a verified local queue record can distinguish tied questions.
+  // Never replace latest.json or look through an incompatible newer copy.
+  const tied = new Set();
+  let stamp;
   for (const name of ['latest.json', ...archives]) {
-    if (!pending.size) break;
+    const group = name.slice(0, 24);
+    if (stamp !== group) tied.clear();
+    stamp = group;
+    if (!pending.size && !tied.size) break;
     const path = join(dir, name);
     if (!existsSync(path)) continue;
     try {
       const report = JSON.parse(readFileSync(path, 'utf8'));
       for (const item of report.items) {
-        if (!pending.delete(item.number)) continue;
+        if (!pending.delete(item.number)) {
+          if (tied.has(item.number)) {
+            const prior = attempts.get(item.number);
+            attempts.set(item.number, prior && acceptReport(report) ? tiedAttempt(prior, item) : null);
+          }
+          continue;
+        }
+        if (tiedAttempt && name !== 'latest.json') tied.add(item.number);
         // Distinguish an incompatible newer attempt from no history at all.
         // Neither its details nor a superseded attempt can authorize a retry.
         if (!acceptReport(report)) attempts.set(item.number, null);
@@ -195,6 +209,7 @@ export function pausedAttempts(numbers, dir = home, legacyOnly = false, acceptRe
       }
     } catch {
       // Unknown history must not authorize a retry from an older report.
+      for (const n of tied) attempts.set(n, null);
       break;
     }
   }

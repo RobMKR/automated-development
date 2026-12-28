@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
 import { names, prefix, dependencies, priority, relatedPull } from './issue-selector.mjs';
 
-import { blockerContext, openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
+import { blockerContext, HistoryConflict, openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
 
 const maxTestFixes = 3;
 const record = (i) => ({
@@ -155,7 +155,11 @@ export async function processIssue(item, issue, ctx) {
   const { data, hash } = await scopeSnapshot(gh, issue, item);
   check(!cp.scope || cp.scope === hash, 'Scope, prerequisites or discussion changed since checkpoint');
   const claiming = cp.step === 'claim' && (!item.label || item.label === 'ready');
-  if (gh.local && claiming && gh.record) item.reply = gh.record(n).reply;
+  if (gh.local && claiming && gh.record) {
+    const { reply } = gh.record(n);
+    check(!reply || reply.binding === fingerprint, 'Private clarification belongs to another profile');
+    item.reply = reply;
+  }
   if (item.reply) {
     const reply = item.reply;
     const valid =
@@ -257,6 +261,12 @@ export async function processIssue(item, issue, ctx) {
       try {
         guard = openGuard(gh.dir, item, issue, config, ctx.earlier);
       } catch (error) {
+        // Storage failures belong to the run. Preserve the claim and leave
+        // this and all other ready issues untouched until an explicit resume.
+        if (!(error instanceof HistoryConflict)) {
+          ctx.suspend?.(error);
+          throw error;
+        }
         if (!claiming) throw error;
         // Persist the refusal before changing the verified ready label.
         // Recovery must finish this transition without retrying admission.
@@ -285,7 +295,7 @@ export async function processIssue(item, issue, ctx) {
     save([], { beginExecution: true });
     await scope();
     if (item.reply && stage === 'triage') await related();
-    const inherited = guard?.open.length && ['implement', 'fix'].includes(stage)
+    const inherited = guard?.open.length && ['implement', 'fix', 'review'].includes(stage)
       ? blockerContext(guard) : undefined;
     // Reserve the invocation in the checkpoint before starting any process.
     if (guard) {
@@ -331,12 +341,13 @@ export async function processIssue(item, issue, ctx) {
     cp.result = result;
     next(step);
   };
-  const updateIfNeeded = async () => {
+  const updateIfNeeded = async (fixAfterUpdate = false) => {
     if (gh.local) {
       if ((await workspace.currentMain(item)) === item.base) return false;
       await scope();
       await related();
       cp.prior = { head: item.head, base: item.base, sol: cp.sol };
+      if (fixAfterUpdate) cp.pendingFix = true;
       item.stage = 'update';
       item.ci = undefined;
       next('update');
@@ -371,7 +382,8 @@ export async function processIssue(item, issue, ctx) {
     if (['triage', 'code', 'local', 'checked', 'review', 'merge', 'update', 'recheck'].includes(cp.step))
       boundary();
     if (guard && cp.step !== 'architecture') {
-      const reason = stopReason(guard, cp.step);
+      const reserved = cp.step === 'update' && (cp.updateReserved || cp.push);
+      const reason = stopReason(guard, reserved ? 'recheck' : cp.step);
       if (reason) escalate(reason);
     }
     switch (cp.step) {
@@ -497,11 +509,13 @@ export async function processIssue(item, issue, ctx) {
         break;
       }
       case 'update':
-        if (guard) {
+        if (guard && !cp.updateReserved && !cp.push) {
+          cp.updateReserved = true;
           guard.updates++;
           save();
         }
         cp.paths = await workspace.updateMain(item, save);
+        delete cp.updateReserved;
         delete cp.push;
         item.round++;
         next('recheck');
@@ -529,7 +543,11 @@ export async function processIssue(item, issue, ctx) {
             '`. Earlier checks and approvals do not apply to this revision.\n\n' +
             cp.result.report,
         );
-        next('local');
+        // A read-only recheck cannot satisfy an outstanding change request.
+        if (cp.pendingFix) {
+          delete cp.pendingFix;
+          next('code');
+        } else next('local');
         break;
       case 'local':
         if (await updateIfNeeded()) break;
@@ -632,7 +650,7 @@ export async function processIssue(item, issue, ctx) {
           if (!guard) check(item.reviewRound < config.maxRounds, 'Review round limit reached');
           item.reviewRound++;
           item.testFix = 0;
-          if (countBeforeUpdate && await updateIfNeeded()) break;
+          if (countBeforeUpdate && await updateIfNeeded(true)) break;
           item.round++;
           next('code');
           break;

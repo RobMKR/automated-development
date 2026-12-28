@@ -155,6 +155,7 @@ export async function work(
           workspace,
           worker: invoke,
           earlier: gh.localIssues ? report.items.slice(0, -1) : undefined,
+          suspend: (error) => control.abort(error),
           refresh,
           save,
           boundary,

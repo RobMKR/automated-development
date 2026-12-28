@@ -8,7 +8,7 @@ import {
   lstatSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { settings, stateDir } from './settings.mjs';
+import { fingerprint, settings, stateDir } from './settings.mjs';
 import { Github, check } from './github.mjs';
 import { prefix, names } from './issue-selector.mjs';
 
@@ -37,7 +37,10 @@ export class LocalQueue extends Github {
         ),
         'Unknown local status',
       );
-      labels.push({ name: prefix + record.state });
+      // Local profiles can share a checkout. A private answer only grants
+      // its owner permission to claim or retire this queue entry.
+      const foreign = record.reply && record.reply.binding !== fingerprint;
+      labels.push({ name: prefix + (foreign ? 'blocked' : record.state) });
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;
     }
@@ -66,6 +69,10 @@ export class LocalQueue extends Github {
       ?.slice(prefix.length);
     check((state ?? null) === (expected ?? null), 'Local queue changed');
     const path = this.file(n);
+    if (state) {
+      const { reply } = this.record(n);
+      check(!reply || reply.binding === fingerprint, 'Private clarification belongs to another profile');
+    }
     if (next) {
       // Commit the private reply and the ready label with one rename.
       const record = { state: next };

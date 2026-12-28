@@ -59,7 +59,10 @@ const stages = {
 };
 const repo = 'https://github.com/' + document.body.dataset.repo + '/';
 const localIssues = document.body.dataset.localIssues === 'true';
-if (localIssues) document.querySelector('a.repo').removeAttribute('href');
+if (localIssues) {
+  document.querySelector('a.repo').removeAttribute('href');
+  $('reserve').min = '30';
+}
 const storageKey = (key) => document.body.dataset.repo + ':' + document.body.dataset.mode + ':' + key;
 let data = {},
   tab = 'queue',
@@ -900,11 +903,12 @@ function resumeButton(issue) {
   return b;
 }
 
-let thread, batches = false, offset = 0, mailKey;
+let thread, batches = false, offset = 0, mailKey, selectedQuestion;
 const mailDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 function openThread(number) {
   thread = number;
+  selectedQuestion = undefined;
   offset = 0;
   renderInbox(false);
   $(number ? 'threadTitle' : 'mailSearch').focus();
@@ -913,16 +917,14 @@ function openThread(number) {
 // Keep drafts in this tab only and restore them only for the verified key.
 const replyDrafts = new Map();
 $('answer').oninput = () => {
-  const { key, messageId } = $('reply').dataset;
+  const { key } = $('reply').dataset;
   if (!key) return;
   const text = $('answer').value;
   for (const [prior, draft] of replyDrafts)
     if (draft.number === thread && prior !== key) replyDrafts.delete(prior);
-  if (text) replyDrafts.set(key, { text, messageId, number: thread });
+  if (text) replyDrafts.set(key, { text, number: thread });
   else replyDrafts.delete(key);
 };
-const currentDraft = () => !batches && thread &&
-  [...replyDrafts.values()].find((draft) => draft.number === thread);
 let extraHistory = 0;
 $('moreHistory').onclick = () => {
   extraHistory++;
@@ -998,9 +1000,7 @@ function renderInbox(keepPosition = true) {
     : (groups.get(thread) || []).filter(matches);
   $('backMail').hidden = batches;
   $('threadTitle').textContent = batches ? 'Run summaries' : history.length ? caption(history[0]) : 'Issue unavailable';
-  const draft = currentDraft();
-  const openQuestion = keepPosition && ($('reply').dataset.key ||
-    (draft && history.find((m) => m.id === draft.messageId)?.question));
+  const openQuestion = keepPosition && selectedQuestion?.key;
   const focusedId = keepPosition && document.activeElement?.dataset.messageId;
   if (focusedId || openQuestion) {
     const index = history.findIndex((m) => focusedId ? m.id === focusedId : m.question === openQuestion);
@@ -1042,6 +1042,11 @@ function renderInbox(keepPosition = true) {
   $('older').hidden = offset + displayed.length >= history.length;
   const question = displayed.find((m) => m.question) ||
     (openQuestion && history.find((m) => m.question === openQuestion));
+  // Keep the selection through partial refreshes only. A saved reply on a
+  // different page must not override explicit navigation through the thread.
+  if (question) selectedQuestion = { key: question.question, messageId: question.id };
+  else if (!keepPosition || !box.more || box.messages.some((m) => m.id === selectedQuestion?.messageId))
+    selectedQuestion = undefined;
   $('reply').hidden = !question;
   if ($('reply').dataset.key !== question?.question) {
     const saved = replyDrafts.get(question?.question);
@@ -1336,12 +1341,12 @@ function switchTab(name) {
   tab = name;
   for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).setAttribute('aria-pressed', String(t === tab));
   list();
-  if (name === 'inbox' && data.inbox?.more && currentDraft() &&
+  if (name === 'inbox' && data.inbox?.more && selectedQuestion &&
       missingInboxSelection(data.inbox.messages)) load();
 }
 function missingInboxSelection(messages) {
   const { messageId, mailKey } = document.activeElement.dataset;
-  const questionId = !$('conversation').hidden && ($('reply').dataset.messageId || currentDraft()?.messageId);
+  const questionId = !$('conversation').hidden && selectedQuestion?.messageId;
   const query = inboxQuery();
   return (messageId && !messages.some((m) => m.id === messageId)) ||
     (questionId && !messages.some((m) => m.id === questionId)) ||

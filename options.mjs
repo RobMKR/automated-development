@@ -9,7 +9,7 @@ npm run runner -- [options]
   --hours 8       Maximum wall time in hours (fractions allowed, up to 24)
   --minutes 90    Alternatively set a maximum of 1–1440 minutes
   --battery 25    Stop at or below this battery percentage when unplugged (1–99)
-  --reserve 60    Stop at or below this remaining weekly Codex % (1–95)
+  --reserve 60    Stop at or below this remaining weekly Codex % (1–95, self-development 30–95)
                   Start new issues only above reserve + 5 points
   --issues 10     Maximum issues to attempt (1–100)
   --rounds 3      Maximum Sol/Astra rounds per issue (1–10)
@@ -91,7 +91,7 @@ export function options(args) {
   const resume = v['resume-issue'];
   if (resume !== undefined && !/^[1-9]\d{0,7}@[a-f0-9]{40}$/.test(resume))
     throw Error('Expected --resume-issue NUMBER@HEAD');
-  const reserve = get('reserve', defaults.stopAtPercent, 1, 95);
+  const reserve = get('reserve', defaults.stopAtPercent, settings.selfDevelopment ? 30 : 1, 95);
   return {
     ...defaults,
     order: issueOrder(v.order),

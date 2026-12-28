@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gate, protocol, intentFile, controlStatus, resumeReport, unfinished } from './run-controls.mjs';
 import { options } from './options.mjs';
+import { settings } from './settings.mjs';
+import { restoredConfig } from './run-controls.mjs';
 const config = options([
   '--minutes',
   '90',
@@ -205,4 +207,13 @@ test('non-live runner commands reach preflight without a report or a live accoun
     assert.equal(result.status, 1);
     assert.match(result.stderr, /fixture preflight reached/, args[0] + ' ' + result.stderr);
   }
+});
+
+test('self-development cannot start or resume below the weekly reserve floor', (t) => {
+  const lower = options(['--reserve', '20']);
+  settings.selfDevelopment = true;
+  t.after(() => { delete settings.selfDevelopment; });
+  assert.throws(() => options(['--reserve', '29']), /reserve/);
+  assert.throws(() => restoredConfig(lower), /reserve/);
+  assert.equal(restoredConfig(config).stopAtPercent, 30);
 });

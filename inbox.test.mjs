@@ -12,7 +12,7 @@ import { stoppedReview } from './resume-issue.mjs';
 import { controlStatus, protocol, resumeReport } from './run-controls.mjs';
 import { options } from './options.mjs';
 import { claimWriter } from './reporter.mjs';
-import { newLocalRun } from './message-ids.mjs';
+import { archiveName, newLocalRun } from './message-ids.mjs';
 import { historyReader, inbox, inboxPage, localSave, publicReport, prose, updateInbox } from './inbox.mjs';
 
 const start = '2026-01-10T10:00:00.000Z';
@@ -970,3 +970,36 @@ test('unsupported and disabled alert delivery preserves generic run records', (t
   assert.equal(inbox(dir).alerts, false);
   assert.throws(() => updateInbox('alerts', { enabled: 'yes' }, dir));
 });
+
+for (const file of [false, true]) {
+  test('a tied archive cannot hide the current verified question, file=' + file, async (t) => {
+    const { dir, gh, submit, report } = await pending(t, file, firstLine, false, true);
+    report.runId = '10000000-0000-4000-b000-000000000000';
+    report.finished = later;
+    const previous = structuredClone(report);
+    previous.runId = 'f0000000-0000-4000-b000-000000000000';
+    previous.items[0].question.nonce = crypto.randomUUID();
+    previous.items[0].attemptId = crypto.randomUUID();
+    for (const h of previous.items[0].handoffs) h.messageId = crypto.randomUUID();
+    for (const event of previous.events) {
+      event.attemptId = previous.items[0].attemptId;
+      event.messageId = crypto.randomUUID();
+    }
+    for (const r of [report, previous]) writeFileSync(join(dir, archiveName(r)), JSON.stringify(r));
+    store(dir, batch(later));
+    await submit();
+    assert.equal(gh.record(1).state, 'ready');
+  });
+
+  test('a foreign private reply survives claim and removal attempts, file=' + file, async (t) => {
+    const { gh, submit, run, contexts } = await pending(t, file);
+    await submit();
+    const record = gh.record(1);
+    record.reply.binding = 'f'.repeat(64);
+    writeFileSync(gh.file(1), JSON.stringify(record));
+    await assert.rejects(run(item()));
+    await assert.rejects(gh.setState(1, null, 'ready'));
+    assert.deepEqual(gh.record(1), record);
+    assert.equal(contexts.length, 1);
+  });
+}

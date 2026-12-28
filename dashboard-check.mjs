@@ -790,6 +790,18 @@ try {
   assert.ok(await focused(selectedThread));
   await page.keyboard.press('Enter');
   assert.match(await page.textContent('#question'), /Original question/);
+  // Reading another page should not let a saved reply pull us back.
+  state.inbox = { alerts: false, version: 'draft-pages', messages: [boundary, ...updates.slice(0, 40).map((m) => ({ ...m }))] };
+  await reload();
+  await page.fill('#answer', 'Keep this draft.');
+  await page.click('#older');
+  await page.getByRole('button', { name: 'Mark displayed read' }).click();
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '21');
+  assert.ok(await page.isHidden('#answer'));
+  assert.equal(await page.locator('#messages article p').first().textContent(), 'Update 19');
+  await page.getByRole('button', { name: 'Newest', exact: true }).click();
+  assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  await page.fill('#answer', '');
   state.inbox = { alerts: false, version: 'full-page', messages: [...updates, boundary] };
   await reload();
   await page.click('#backMail');

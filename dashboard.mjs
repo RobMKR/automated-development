@@ -225,7 +225,15 @@ export function issueView(issues, attempts = new Map()) {
 }
 
 function queueAttempts(gh, numbers) {
-  return gh.local ? pausedAttempts(numbers, gh.dir, false, localReport) : pausedAttempts(numbers);
+  if (!gh.local) return pausedAttempts(numbers);
+  return pausedAttempts(numbers, gh.dir, false, localReport, (prior, item) => {
+    const record = gh.record(item.number);
+    if (record.state === 'needs-input' && record.question)
+      return questionKey(item) === record.question ? item : prior;
+    if (item.reviewGuard?.decision) return item;
+    if (prior.reviewGuard?.decision) return prior;
+    return (item.reviewGuard?.generation ?? 0) > (prior.reviewGuard?.generation ?? 0) ? item : prior;
+  });
 }
 
 export async function editQueue(gh, inventory, op, data, readAttempts, answer) {

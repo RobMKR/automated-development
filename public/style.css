@@ -911,10 +911,12 @@ footer {
 }
 #saving,
 #message,
+#historyNotice,
 #offline {
   padding: 12px 18px;
 }
 #message,
+#historyNotice,
 #offline {
   margin-bottom: 14px;
   color: #ffd79e;

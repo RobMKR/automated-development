@@ -97,6 +97,8 @@ function alertUser(msg) {
   $('message').hidden = !msg;
   $('message').textContent = msg;
 }
+class ConnectionLost extends Error {}
+
 async function api(path, body) {
   const headers = { 'X-Automation': 'dashboard', 'X-Profile': document.body.dataset.binding };
   headers['X-View'] = viewing ? 'offline' : 'connected';
@@ -106,9 +108,19 @@ async function api(path, body) {
     req.method = 'POST';
     req.body = JSON.stringify(body);
   }
-  const res = await fetch('/api/' + path, req);
-  const json = await res.json();
-  if (!res.ok) throw Error(json.error || 'Request failed');
+  let res, text;
+  try {
+    res = await fetch('/api/' + path, req);
+    text = await res.text();
+  } catch (error) {
+    throw new ConnectionLost(error.message);
+  }
+  const json = JSON.parse(text);
+  if (!res.ok) {
+    const error = Error(json.error || 'Request failed');
+    if (viewing && path === 'history' && res.status === 400) error.code = json.code;
+    throw error;
+  }
   return json;
 }
 // Serialize writes. Keep the picker and settings responsive while GitHub verifies each change.
@@ -1364,7 +1376,7 @@ function missingInboxSelection(messages) {
     (mailKey?.startsWith('issue-') && !messages.some((m) => 'issue-' + m.number === mailKey && matchesInbox(m, query)));
 }
 
-export async function load() {
+export async function load(retryHistory = true) {
   if (busy || edits.size) return;
   const id = ++revision;
   clearTimeout(timer);
@@ -1403,6 +1415,7 @@ export async function load() {
     }
     data = snapshot;
     snapshotAt = Date.now();
+    $('historyNotice').hidden = true;
     $('offline').hidden = true;
     document.body.classList.remove('offline');
     connected = true;
@@ -1410,8 +1423,21 @@ export async function load() {
     $('connection').className = 'local on';
     if (viewing) renderInbox();
     else render();
-  } catch {
+  } catch (error) {
     if (id !== revision) return;
+    if (viewing && !(error instanceof ConnectionLost)) {
+      // Another tab can replace the snapshot mid-page. Discard every partial
+      // page and retry once without touching the rendered selection or focus.
+      const stale = error.code === 'stale-history';
+      if (stale && retryHistory) return load(false);
+      $('historyNotice').textContent = stale
+        ? 'History changed again. Keeping your place and retrying automatically.'
+        : 'Could not refresh the local Inbox. Retrying automatically. Reload if this continues.';
+      $('historyNotice').hidden = false;
+      $('moreHistory').disabled = !connected;
+      return;
+    }
+    $('historyNotice').hidden = true;
     connected = false;
     $('offline').hidden = false;
     document.body.classList.add('offline');

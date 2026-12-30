@@ -211,6 +211,10 @@ test('file profile opens only filtered Inbox history and rejects every run, queu
   assert.equal((await post('alerts', { enabled: false }, { 'content-type': 'text/plain' })).status, 404);
   assert.equal((await post('alerts', { enabled: 'yes' })).status, 400);
   assert.equal((await post('read', { ids: ['x'.repeat(2050)] })).status, 400);
+  // A valid preference with padding exceeds 2048 bytes only after UTF-8 encoding.
+  const padded = { enabled: false, padding: 'é'.repeat(1024) };
+  assert.ok(JSON.stringify(padded).length < 2048 && Buffer.byteLength(JSON.stringify(padded)) > 2048);
+  assert.equal((await post('alerts', padded)).status, 400);
   assert.equal((await status()).alerts, true);
   assert.equal(readFileSync(latest, 'utf8'), JSON.stringify(paused));
   assert.equal(JSON.parse(readFileSync(queue, 'utf8')).state, 'needs-input');
@@ -251,7 +255,9 @@ test('GitHub-backed local history pages by saved cursor and validates current ow
   const tail = (await page.json()).inbox;
   assert.deepEqual(tail.messages.map((m) => m.title), ['Example 2', 'Example 1', 'Example 0']);
   assert.equal(tail.more, undefined);
-  assert.equal((await post('history', { before: '0'.repeat(64), version })).status, 400);
+  const invalid = await post('history', { before: '0'.repeat(64), version });
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).code, undefined);
   const id = box.messages[0].id;
   const removed = box.messages[1].id;
   archive(dir, report('a'.repeat(64), 201, 'Another profile'));
@@ -260,9 +266,23 @@ test('GitHub-backed local history pages by saved cursor and validates current ow
   assert.doesNotMatch(await denied.text(), /Another profile|latest.json|Unknown message/);
   assert.equal((await post('read', { ids: [id, id] })).status, 400);
   assert.equal((await status()).unread, 203);
+  // Another tab records a receipt and polls status before the first tab pages.
+  const first = await status();
   assert.equal((await post('read', { ids: [id] })).status, 200);
   const current = await status();
   assert.equal(current.unread, 202);
+  assert.notEqual(current.version, first.version);
+  const stale = await post('history', { before: first.more, version: first.version });
+  assert.equal(stale.status, 400);
+  assert.deepEqual(await stale.json(), {
+    code: 'stale-history', error: 'Inbox history changed. Reload earlier messages.',
+  });
+  const rebuilt = await post('history', { before: current.more, version: current.version });
+  assert.equal(rebuilt.status, 200);
+  const last = (await rebuilt.json()).inbox;
+  assert.equal(last.version, current.version);
+  assert.deepEqual(last.messages.map((m) => m.id), tail.messages.map((m) => m.id));
+  assert.equal(last.unread, 202);
   assert.equal(current.messages[0].title, 'Incoming');
   assert.ok(current.messages[0].unread);
   assert.equal((await get('/api/status', { 'x-profile': 'f'.repeat(64) })).status, 403);

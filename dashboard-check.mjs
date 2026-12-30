@@ -1,10 +1,15 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { serverFor, startArgs } from './dashboard.mjs';
-import { publicReport } from './inbox.mjs';
+import { StaleHistory } from './dashboard-server.mjs';
+import { inboxPage, publicReport } from './inbox.mjs';
 import { fingerprint } from './settings.mjs';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const screenshots = process.env.AUTOMATION_TEST_SCREENSHOTS || mkdtempSync(join(tmpdir(), 'dashboard-ui-'));
 const port = 47192;
 const app = 'http://127.0.0.1:' + port;
 const state = {
@@ -371,11 +376,7 @@ try {
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       'overflow at ' + width,
     );
-    if (process.env.AUTOMATION_TEST_SCREENSHOTS)
-      await page.screenshot({
-        path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/dashboard-' + width + '.png',
-        fullPage: true,
-      });
+    await page.screenshot({ path: join(screenshots, 'dashboard-' + width + '.png'), fullPage: true });
   }
   active.stage = 'local';
   active.activity = 'Playwright browser tests';
@@ -935,9 +936,24 @@ try {
   // Exercise the same HTTP allowlist and asset bindings with a fictional Inbox.
   let box = { messages: [], alerts: false };
   const seen = [];
+  const historyVersions = [];
+  let otherTabReads = 0;
   viewer = serverFor({
-    status: () => ({ inbox: box }),
+    status: () => ({ inbox: inboxPage(box) }),
     action(op, body) {
+      if (op === 'history') {
+        historyVersions.push(body.version);
+        // Simulate a second tab saving a receipt and refreshing the shared
+        // snapshot after status but before this request reaches the reader.
+        if (otherTabReads > 0) {
+          const next = box.messages.find((m) => m.unread && !m.action);
+          next.unread = false;
+          box.version += '-receipt';
+          otherTabReads--;
+        }
+        if (body.version !== box.version) throw new StaleHistory();
+        return { inbox: inboxPage(box, body.before) };
+      }
       seen.push(op);
       if (op === 'read') {
         assert.deepEqual(body.ids, [example.id]);
@@ -980,6 +996,7 @@ try {
     await view.goto(origin);
     await view.waitForSelector('#mail:visible');
     assert.match(await view.textContent('#threadsList'), /No saved messages/);
+    await view.screenshot({ path: join(screenshots, 'offline-empty-' + width + '.png') });
     assert.match(await view.textContent('.viewerIntro'), /without --offline/);
     assert.ok(await view.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches));
     assert.ok(await view.isVisible('header .viewerOnly'));
@@ -988,8 +1005,9 @@ try {
     for (const id of ['start', 'resume', 'queue', 'refresh', 'configure', 'add', 'submitReply'])
       assert.ok(await view.isHidden('#' + id), id);
     const poll = () => view.evaluate(() => import('/app.js').then((module) => module.load()));
+    const pendingQuestion = { ...example, action: true, unread: true, question: 'a'.repeat(64) };
     box.messages = [
-      { ...example, action: true, unread: true, question: 'a'.repeat(64) },
+      { ...pendingQuestion },
       { ...incoming, unread: true },
     ];
     await poll();
@@ -1003,8 +1021,7 @@ try {
     assert.ok(await view.isHidden('#reply'));
     assert.match(await view.textContent('#messages'), /Needs input/);
     assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    if (process.env.AUTOMATION_TEST_SCREENSHOTS)
-      await view.screenshot({ path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/offline-' + width + '.png' });
+    await view.screenshot({ path: join(screenshots, 'offline-' + width + '.png') });
     const read = view.locator('#messages article button');
     await read.focus();
     await poll();
@@ -1016,6 +1033,70 @@ try {
     await view.check('#alerts');
     await view.waitForSelector('#alerts:enabled');
     assert.equal(box.alerts, true);
+
+    // Keep the searched question focused as it moves from entry 200 to 201.
+    box = {
+      alerts: true, version: 'boundary',
+      messages: [...updates.map((m) => ({ ...m, unread: true })), pendingQuestion],
+    };
+    await poll();
+    await read.focus();
+    await view.screenshot({ path: join(screenshots, 'offline-before-refresh-' + width + '.png') });
+    box.messages.unshift({ ...incoming, unread: true });
+    box.version = 'arrival';
+    historyVersions.length = 0;
+    otherTabReads = 1;
+    await poll();
+    assert.deepEqual(historyVersions, ['arrival', 'arrival-receipt']);
+    assert.equal(await view.inputValue('#mailSearch'), example.text);
+    assert.equal(await view.locator('#messages article').count(), 1);
+    assert.ok(await focused(read));
+    assert.equal(await read.getAttribute('data-message-id'), example.id);
+    assert.match(await view.textContent('#mailStatus'), /^200 unread · 1 need input$/);
+    assert.ok(await view.isHidden('#moreHistory'));
+    assert.ok(await view.isHidden('#historyNotice'));
+    assert.ok(await view.isHidden('#offline'));
+    assert.ok(await view.isEnabled('#alerts'));
+    await view.screenshot({ path: join(screenshots, 'offline-after-refresh-' + width + '.png') });
+
+    // Stop after a single rebuild if both snapshots expire. Keep the last
+    // complete view usable until the next normal poll.
+    box.version = 'contended';
+    historyVersions.length = 0;
+    otherTabReads = 2;
+    await poll();
+    assert.deepEqual(historyVersions, ['contended', 'contended-receipt']);
+    assert.match(await view.textContent('#historyNotice'), /History changed again/);
+    assert.ok(await view.isVisible('#historyNotice'));
+    assert.ok(await view.isHidden('#offline'));
+    assert.match(await view.textContent('#connection'), /Localhost:/);
+    assert.ok(await view.isEnabled('#alerts'));
+    assert.ok(await focused(read));
+    await view.screenshot({ path: join(screenshots, 'offline-retrying-' + width + '.png') });
+    await poll();
+    assert.ok(await view.isHidden('#historyNotice'));
+    assert.ok(await focused(read));
+    assert.match(await view.textContent('#mailStatus'), /^198 unread · 1 need input$/);
+
+    // A rejected cursor should wait for the next poll without a disconnect.
+    box.version = 'invalid-cursor';
+    historyVersions.length = 0;
+    let rejected = 0;
+    await view.route('**/api/history', (route) => {
+      rejected++;
+      return route.fulfill({ status: 400, json: { error: 'Invalid cursor' } });
+    });
+    await poll();
+    assert.equal(rejected, 1);
+    assert.ok(await view.isVisible('#historyNotice'));
+    assert.match(await view.textContent('#historyNotice'), /Could not refresh/);
+    assert.ok(await view.isHidden('#offline'));
+    assert.ok(await view.isEnabled('#alerts'));
+    assert.ok(await focused(read));
+    await view.unroute('**/api/history');
+    await poll();
+    assert.deepEqual(historyVersions, ['invalid-cursor']);
+    assert.ok(await view.isHidden('#historyNotice'));
     disconnected = true;
     await poll();
     assert.ok(await view.isVisible('#offline'));
@@ -1034,6 +1115,7 @@ try {
   assert.deepEqual(seen, ['read', 'alerts', 'read', 'alerts']);
   assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
+  console.log('Captured desktop and phone dashboard screenshots with fictional history.');
   console.log(
     'Isolated UI passed: keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',
   );

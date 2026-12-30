@@ -1,7 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { check } from './check.mjs';
-import { serverFor } from './dashboard-server.mjs';
+import { serverFor, StaleHistory } from './dashboard-server.mjs';
 import { historyReader, inboxPage, localInbox, updateInbox } from './inbox.mjs';
 import { offline, settings, stateDir } from './settings.mjs';
 import { claimWriter } from './writer.mjs';
@@ -15,8 +15,8 @@ export function startOffline() {
     },
     action(op, data) {
       if (op === 'history') {
-        check(typeof data.version === 'string' && history(data.version).version === data.version,
-          'Reload history');
+        check(typeof data.version === 'string' && data.version, 'Expected a history version');
+        if (history(data.version).version !== data.version) throw new StaleHistory();
         return updateInbox(op, data, stateDir, history);
       }
       check(op === 'read' || op === 'alerts', 'Inbox only');

@@ -15,6 +15,8 @@ const routes = new Map([
 ]);
 const offlinePosts = new Set(['/api/history', '/api/read', '/api/alerts']);
 
+export class StaleHistory extends Error {}
+
 export function serverFor(adapter, listenPort = settings.port, { offline = false } = {}) {
   return createServer(async (req, res) => {
     const host = req.headers.host;
@@ -103,6 +105,8 @@ export function serverFor(adapter, listenPort = settings.port, { offline = false
       }
       send(404, { error: 'Not found' });
     } catch (error) {
+      if (offline && error instanceof StaleHistory)
+        return send(400, { code: 'stale-history', error: 'Inbox history changed. Reload earlier messages.' });
       if (offline) return send(400, { error: 'Could not update the local Inbox. Reload and try again.' });
       if (localInbox || ['/api/history', '/api/read', '/api/alerts', '/api/answer'].includes(req.url))
         return send(400, { error: 'Could not confirm this change. Refresh and check the queue, scope and plain text.' });

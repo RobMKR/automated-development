@@ -6,7 +6,18 @@ export const ghBin = existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh'
 export function run(
   command,
   args,
-  { cwd, signal, input, onSpawn, onLine, timeout = 60000, env = {}, max = 16000000, silent = false } = {},
+  {
+    cwd,
+    signal,
+    input,
+    onSpawn,
+    onLine,
+    timeout = 60000,
+    env = {},
+    inheritEnv = true,
+    max = 16000000,
+    silent = false,
+  } = {},
 ) {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -15,7 +26,7 @@ export function run(
       detached: true,
       stdio: 'pipe',
       env: {
-        ...process.env,
+        ...(inheritEnv ? process.env : {}),
         GH_PROMPT_DISABLED: '1',
         GIT_TERMINAL_PROMPT: '0',
         GIT_SSH_COMMAND: 'ssh -oBatchMode=yes -oStrictHostKeyChecking=yes',

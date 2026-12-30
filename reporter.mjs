@@ -1,6 +1,10 @@
+import { indexReviewBudgets } from './review-guard.mjs';
+import { archiveName, archivePattern } from './message-ids.mjs';
 import { settings, stateDir } from './settings.mjs';
 import {
   readdirSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   writeFileSync,
   renameSync,
@@ -12,6 +16,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { constants, openSync, closeSync, fstatSync } from 'node:fs';
 import { parseEnv } from 'node:util';
+import { createRequire } from 'node:module';
 import { check, web } from './github.mjs';
 import { controlStatus, intentFile, protocol } from './run-controls.mjs';
 import { threadMessage } from './slack-threads.mjs';
@@ -87,58 +92,124 @@ export function requestControl(action, id) {
   );
   commands.write(state.id, action);
 }
+// SQLite releases the exclusive lock even on a crash. Keep the PID marker for
+// controls and compatibility with existing dashboard processes.
+export function claimWriter(dir) {
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+  const db = new DatabaseSync(join(dir, 'writer.sqlite'));
+  try {
+    db.exec('BEGIN EXCLUSIVE');
+    return () => db.close();
+  } catch (error) {
+    db.close();
+    throw Error('Unable to acquire the exclusive runner lock', { cause: error });
+  }
+}
 export function acquire(control, current = () => undefined) {
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  check(!running(), 'Another Automation run is active');
-  if (existsSync(lock)) unlinkSync(lock);
-  writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
-  if (existsSync(stopFile)) unlinkSync(stopFile);
+  const unlock = claimWriter(home);
+  try {
+    check(!running(), 'Another Automation run is active');
+    if (existsSync(lock)) unlinkSync(lock);
+    writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+    if (existsSync(stopFile)) unlinkSync(stopFile);
+  } catch (error) {
+    unlock();
+    throw error;
+  }
   const timer = setInterval(() => {
     if (existsSync(stopFile) || commands.read(current()) === 'stop') control.abort(Error('Stop requested'));
   }, 1000);
   return () => {
     clearInterval(timer);
-    unlinkSync(lock);
+    try {
+      if (readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock);
+    } finally {
+      unlock();
+    }
   };
 }
-export function persist(report) {
-  const temp = file + '.' + process.pid;
-  writeFileSync(temp, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
-  renameSync(temp, file);
-  if (report.finished)
-    writeFileSync(
-      join(home, report.started.replaceAll(':', '-') + '.json'),
-      JSON.stringify(report, null, 2) + '\n',
-      { flag: 'wx', mode: 0o600 },
-    );
+// Publish complete archives without ever overwriting a different snapshot.
+// Both this path and recovery run under the existing exclusive writer lock.
+function archiveFinished(dir, report, snapshot) {
+  const archive = join(dir, archiveName(report));
+  if (!existsSync(archive)) {
+    const temp = archive + '.' + crypto.randomUUID();
+    try {
+      writeFileSync(temp, snapshot, { flag: 'wx', mode: 0o600, flush: true });
+      linkSync(temp, archive);
+    } finally {
+      if (existsSync(temp)) unlinkSync(temp);
+    }
+  } else {
+    check(lstatSync(archive).isFile() && readFileSync(archive, 'utf8') === snapshot,
+      'Conflicting run archive. Inspect the finished checkpoint before continuing.');
+  }
+  indexReviewBudgets(dir, report);
+}
+
+const initialized = new WeakMap();
+export function persist(report, dir = home) {
+  const target = join(dir, 'latest.json');
+  // A crash can leave a finished checkpoint as the only copy. Repair it
+  // before the first write of a new session, even if the budget index failed.
+  if (initialized.get(report) !== target) {
+    if (existsSync(target)) {
+      const snapshot = readFileSync(target, 'utf8');
+      const prior = JSON.parse(snapshot);
+      if (prior.finished) archiveFinished(dir, prior, snapshot);
+    }
+    initialized.set(report, target);
+  }
+  const temp = target + '.' + process.pid;
+  const snapshot = JSON.stringify(report, null, 2) + '\n';
+  writeFileSync(temp, snapshot, { mode: 0o600, flush: !!report.finished });
+  renameSync(temp, target);
+  if (report.finished) archiveFinished(dir, report, snapshot);
 }
 export function latest() {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 // A newer batch may have replaced latest.json since an issue was paused.
-export function pausedAttempts(numbers, dir = home, legacyOnly = false) {
+export function pausedAttempts(numbers, dir = home, legacyOnly = false, acceptReport = () => true, tiedAttempt) {
   const pending = new Set(numbers);
   const attempts = new Map();
   if (!pending.size || !existsSync(dir)) return attempts;
   const archives = readdirSync(dir)
-    .filter((name) => /^\d{4}-\d{2}-\d{2}T[\d.-]+Z\.json$/.test(name))
+    .filter((name) => archivePattern.test(name))
     .sort()
     .reverse();
+  // Only a verified local queue record can distinguish tied questions.
+  // Never replace latest.json or look through an incompatible newer copy.
+  const tied = new Set();
+  let stamp;
   for (const name of ['latest.json', ...archives]) {
-    if (!pending.size) break;
+    const group = name.slice(0, 24);
+    if (stamp !== group) tied.clear();
+    stamp = group;
+    if (!pending.size && !tied.size) break;
     const path = join(dir, name);
     if (!existsSync(path)) continue;
     try {
       const report = JSON.parse(readFileSync(path, 'utf8'));
       for (const item of report.items) {
-        if (
-          pending.delete(item.number) &&
-          (!legacyOnly || (report.protocol === undefined && report.finished))
-        )
+        if (!pending.delete(item.number)) {
+          if (tied.has(item.number)) {
+            const prior = attempts.get(item.number);
+            attempts.set(item.number, prior && acceptReport(report) ? tiedAttempt(prior, item) : null);
+          }
+          continue;
+        }
+        if (tiedAttempt && name !== 'latest.json') tied.add(item.number);
+        // Distinguish an incompatible newer attempt from no history at all.
+        // Neither its details nor a superseded attempt can authorize a retry.
+        if (!acceptReport(report)) attempts.set(item.number, null);
+        else if (!legacyOnly || (report.protocol === undefined && report.finished))
           attempts.set(item.number, item);
       }
     } catch {
       // Unknown history must not authorize a retry from an older report.
+      for (const n of tied) attempts.set(n, null);
       break;
     }
   }

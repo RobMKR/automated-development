@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Workspace } from './workspace.mjs';
+import { settings } from './settings.mjs';
 
 async function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'automation-base-'));
@@ -124,6 +125,35 @@ test('recover an interrupted push against the original branch without a duplicat
   workspace.push = async () => assert.fail('no duplicate push');
   await workspace.publish(snapshot, () => {});
   assert.equal(snapshot.head, expected);
+});
+
+test('a second local commit resumes without a remote branch or duplicate commit', async (t) => {
+  const before = settings.delivery;
+  t.after(() => {
+    settings.delivery = before;
+  });
+  settings.delivery = 'local';
+  const { item, workspace, worker, local } = await setup(t);
+  const previous = item.head;
+  item.round++;
+  item.checkpoint = { step: 'publish' };
+  writeFileSync(join(item.path, 'PLAN.md'), 'local fix\n');
+  await assert.rejects(
+    workspace.publish(item, () => {
+      throw Error('Simulated crash');
+    }),
+    /crash/,
+  );
+  const pending = worker('rev-parse', 'HEAD');
+  assert.notEqual(pending, previous);
+  assert.equal(item.head, previous);
+  assert.deepEqual(await workspace.publish(item, () => {}), ['PLAN.md']);
+  assert.equal(item.head, pending);
+  assert.equal(item.ci, undefined);
+  assert.equal(worker('rev-parse', 'HEAD^'), previous);
+  assert.equal(local('ls-remote', 'origin', 'refs/heads/' + item.branch), '');
+  worker('push', 'origin', 'HEAD');
+  await assert.rejects(workspace.publish(item), /Unexpected remote/);
 });
 
 test('recovery checks the registered checkout, preserves partial Sol work and refuses outside changes', async (t) => {

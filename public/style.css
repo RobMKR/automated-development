@@ -1683,3 +1683,75 @@ dialog::backdrop {
     margin-left: 71px;
   }
 }
+
+nav:has(#inbox:not([hidden])) {
+  flex-wrap: wrap;
+  gap: 0 12px;
+}
+#mail {
+  padding: 16px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.mailbar, #mail article {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.mailbar input[type='search'] {
+  min-width: 0;
+  width: 100%;
+}
+.mailbar label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#mail textarea, #mail input[type='search'] {
+  color: var(--text);
+  background: #131a22;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font: inherit;
+  padding: 10px;
+}
+#mail button[aria-pressed='true'], #mail strong {
+  color: var(--mint);
+}
+#mailStatus, #mail small, #mail time {
+  color: var(--muted);
+  font-size: 13px;
+}
+#threadsList button {
+  width: 100%;
+  align-items: flex-start;
+  flex-direction: column;
+  white-space: normal;
+  text-align: left;
+  margin-bottom: 6px;
+  padding: 12px;
+}
+#mail article {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-block: 12px;
+}
+#mail article p {
+  flex-basis: 100%;
+  margin: 0;
+}
+#reply {
+  display: grid;
+  margin-top: 16px;
+  gap: 10px;
+}
+#reply textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+}
+#mail :focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}

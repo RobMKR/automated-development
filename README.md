@@ -2,7 +2,135 @@
 
 Run a GitHub issue queue from a Mac. Astra checks the scope, Sol implements in a separate Git worktree, Docker runs the target project's npm scripts, and Astra reviews the result. The dashboard shows the current stage, recent actions, elapsed time, checks, review rounds and remaining weekly usage.
 
-## Quick start
+**Already have local profiles?** Follow [Install the reviewed inbox offline](#install-the-reviewed-inbox-offline) to add the inbox and test macOS alerts. For a new project, see [Quick start with GitHub](#quick-start-with-github).
+
+## Install the reviewed inbox offline
+
+Install the code **once** in the standalone automation checkout. Enable alerts **separately** for each profile. This walkthrough uses two existing profiles on one Mac.
+
+| Profile | Dashboard port | Expected notification title |
+| --- | --- | --- |
+| `api` | 47832 | Automation · Port 47832 |
+| `mobile` | 47833 | Automation · Port 47833 |
+
+These steps use local files and macOS only. Leave the dashboards closed. Local delivery still reads GitHub for GitHub-backed queues, and a dashboard can check Codex usage or resume interrupted work. Skip setup, verify, doctor and dashboard startup during this offline walkthrough.
+
+### 1. Check the existing installation
+
+Use Terminal with Node 24 and Git. Run the blocks in order in the same shell. Adjust the first path if you installed the tool elsewhere. Wait for all workers using this checkout to finish, then quit any dashboard servers with Control-C in their own terminals. Closing a browser tab alone leaves its server running.
+
+```sh
+cd "$HOME/www/automated-development"
+node --version
+git status --short
+node --input-type=module <<'NODE'
+import { existsSync } from 'node:fs';
+import { loadProfile, statePath } from './profile.mjs';
+for (const name of ['api', 'mobile', 'self']) {
+  const p = loadProfile(name);
+  const locked = existsSync(statePath(p) + '/runner.lock');
+  console.log(name, p.port, p.delivery, locked ? 'check runner lock' : 'no runner lock');
+  if (locked || p.delivery !== 'local' || p.merge || p.project || p.slack)
+    throw Error('Stop and inspect ' + name + ' before continuing');
+}
+NODE
+```
+
+Check that the ports match your profiles and that all three lines say `local` and `no runner lock`. Stop on any error. Inspect any lock before continuing. Never delete a lock to force an update. Keep the existing bootstrap edits, including untracked files. The approved patch builds on them.
+
+### 2. Verify and apply the approved patch
+
+This example uses the local self-development pilot at revision `561dd2e3f61441fc2f0c2fcd2c9c3ead9eb41cb2`. Its [review report](.profiles/self/inbox-pilot.md) and patch are private, Git-ignored files on the reviewing Mac. A fresh clone will lack them. If you already have `inbox.mjs` installed, skip the patch and continue at step 3. If the patch is missing, stop and locate the approved artifact.
+
+```sh
+patch_file=.profiles/self/inbox-561dd2e3f6.patch
+expected=198da32c5348b6c6a8c7ee85a85acffc9c55c6f819d45f0a6aff784d2de4a46f
+printf '%s  %s\n' "$expected" "$patch_file" | shasum -a 256 -c - &&
+  git apply --stat "$patch_file" &&
+  git apply --check --whitespace=error "$patch_file"
+```
+
+Expect `OK`, a summary of 15 files and no errors. This only previews the update. If a check fails, leave the checkout alone and compare it with the review report. When ready, run the following block to change the working files. It leaves both target repositories, the Git index and your profiles alone.
+
+```sh
+printf '%s  %s\n' "$expected" "$patch_file" | shasum -a 256 -c - &&
+  git apply --whitespace=error "$patch_file" &&
+  git apply --reverse --check "$patch_file" &&
+  node --check inbox.mjs &&
+  git status --short
+```
+
+The reverse check confirms the patch is present without undoing it. You should now see `inbox.mjs` and `inbox.test.mjs`. No dependency installation, commit, push or target checkout change is needed.
+
+### 3. Configure alerts without starting a dashboard
+
+Paste this function once in the same Terminal window. It uses the installed inbox code and selects exactly one profile per call. The function disappears when you close the shell. The on/off preference persists in that profile's private state directory.
+
+```sh
+automation_inbox_alerts() {
+  AUTOMATION_PROFILE="${1:?Supply a profile name}" node --input-type=module - "${2:-status}" <<'NODE'
+import { fixture, settings } from './settings.mjs';
+import { inbox, localInbox, localSave, updateInbox } from './inbox.mjs';
+const action = process.argv[2];
+if (fixture || !localInbox || settings.merge || settings.project)
+  throw Error('Expected a local profile without integrations');
+if (!['status', 'on', 'off', 'test'].includes(action))
+  throw Error('Choose status, on, off or test');
+if (action === 'on' || action === 'off')
+  updateInbox('alerts', { enabled: action === 'on' });
+const { alerts } = inbox();
+console.log(process.env.AUTOMATION_PROFILE, settings.port, alerts ? 'on' : 'off');
+if (action === 'test') {
+  if (!alerts || process.platform !== 'darwin') throw Error('Enable alerts on a Mac first');
+  const sample = { events: [] };
+  const save = localSave(sample, () => {});
+  sample.finished = new Date().toISOString();
+  save();
+  console.log('Requested one test banner. Check Notification Center.');
+}
+NODE
+}
+```
+
+First read the current settings. Then turn alerts on for each profile. Each call starts a fresh Node process, so the final two commands check that the preferences were saved.
+
+```sh
+automation_inbox_alerts api status
+automation_inbox_alerts mobile status
+automation_inbox_alerts api on
+automation_inbox_alerts mobile on
+automation_inbox_alerts api status
+automation_inbox_alerts mobile status
+```
+
+Expect `api 47832 on` and `mobile 47833 on`. The **Inbox → macOS alerts** checkbox uses the same preference when you later open a dashboard. Changing a profile's configuration can change its fingerprint, so recheck the setting after editing a profile.
+
+### 4. Confirm both macOS notifications
+
+Run one command at a time. Look for **Batch complete** under the matching port in the table above before testing the next profile.
+
+```sh
+automation_inbox_alerts api test
+automation_inbox_alerts mobile test
+```
+
+The test passes an in-memory completion through the runner's notification path with a no-op report writer. It sends a real local notification without creating a batch, adding inbox messages, marking anything read or launching an agent. Terminal confirms only the request. **Seeing each port in Notification Center confirms delivery.**
+
+If an alert is missing, check the profile's status, macOS **System Settings → Notifications** for the sender, and Focus. Allow notifications if macOS prompts you, then repeat just that profile's test. Native delivery is best effort. Real messages remain in Inbox even if macOS suppresses the banner.
+
+### Turn alerts off or undo the update
+
+To mute one profile, run `automation_inbox_alerts api off` or `automation_inbox_alerts mobile off`. This leaves its history intact. To remove the code too, turn off both preferences first, make sure the workers and servers are idle again, then run the following from the same checkout with `patch_file` and `expected` from step 2.
+
+```sh
+printf '%s  %s\n' "$expected" "$patch_file" | shasum -a 256 -c - &&
+  git apply --reverse --check "$patch_file" &&
+  git apply --reverse "$patch_file"
+```
+
+Stop if the reverse check fails. Review intervening edits before proceeding. Reversing the patch leaves the bootstrap, private reports and profile files in place.
+
+## Quick start with GitHub
 
 Use macOS, Node 24, npm, Git with a configured author, GitHub CLI signed in to github.com, a local Docker engine and a signed-in Codex installation with Sol and Astra available. The target must be a trusted npm project with a root package-lock.json, a writable GitHub origin and a main branch. Use a separate checkout for this tool.
 
@@ -25,6 +153,42 @@ npm start -- --profile mobile
 ```
 
 Replace the example owner, repositories, paths and scripts with real ones. You can set `AUTOMATION_PROFILE=mobile` instead of passing `--profile mobile`. The default profile name is `default`. Setup checks both fetch and push URLs and records the canonical repository name, GitHub node ID, visibility, account, and checkout in `.profiles/NAME.json`. Setup never overwrites an existing profile, creates labels, or starts a worker. The profile directory is ignored by Git. Restart after changing profile settings. An open browser tab cannot issue commands to a different profile on the same port.
+
+## Supervised self-development
+
+Run `npm run bootstrap:self` from the coordinator checkout to prepare a **pending** profile offline. The default name is `self` and the port is `47834`. Override either with `-- --profile NAME --port PORT`. The command reads the local GitHub origin URL and clones committed local main into `.profiles/NAME/checkout` with its own Git database. It leaves working edits, ignored files and credentials behind. It checks the lockfile and scripts, then records `.profiles/NAME/pending.json`. Repeating preparation checks the existing clone without resetting it. A pending profile cannot run.
+
+**Local file mode** requires no GitHub connection. Activate with `npm run bootstrap:self -- --local`. Add a private `.profiles/self/issues/1.json` with string fields `title` and `body`. The number comes from the filename. Keep it unique across runs. Files cannot queue themselves. Use the following sequence only with authorization to run agents. The test image build may download public dependencies and Codex uses the signed-in account.
+
+```sh
+npm run verify -- --profile self --run-checks
+npm run runner -- --profile self --doctor
+npm run runner -- --profile self --queue 1
+npm run runner -- --profile self --plan
+npm run runner -- --profile self --issues 1 --minutes 90 --reserve 30
+```
+
+The coordinator uses the independent clone's committed local main as its baseline. It detects advances there and never fetches, pushes or contacts GitHub in file mode. Worktrees and reports live under `.profiles/self/state`. The original coordinator's working edits are excluded. To test a new bootstrap revision first review and commit the intended files in the independent clone. Avoid concurrent manual changes. Keep secrets outside issue files and tracked files. Agent processes receive an environment allowlist, which is not a full OS account boundary.
+
+Alternatively, for a pending profile only and with authorization for GitHub reads, use `npm run bootstrap:self -- --bind` with the same name and port. This selects GitHub issues and remote main. Setup verifies the account, visibility and repository identity before creating the active profile. No labels, issues, dashboard or workers are created by setup.
+
+Before a supervised pilot, follow [milestone 1](PLAN.md). The self profile requires `npm run test` (including disposable Git integration tests) followed by `npm run test:ui` using container Chromium. The test phase has no external network. A failed or incomplete check blocks handoff.
+
+Start the bound dashboard manually with `npm start -- --profile self`. Recovery always requires explicit Resume for this profile. Candidates may change root JavaScript modules and tests using the repository's lowercase `.mjs` naming convention, the four dashboard assets, README and PLAN. Profiles, prompts, dependencies, CI and hidden files remain excluded. The coordinator uses its installed rules and never loads a candidate as an update.
+
+Passing checks and Astra review leave **Human review required** on a local branch. Inspect the exact diff, check evidence and any changes to authorization, verification and isolation before deciding whether to accept it. There is no automatic installation, merge, push, Slack or Project sync. Leave the coordinator unchanged to decline a candidate. Retain the worktree for inspection and never replace files beneath active workers.
+
+### Review limits for local issue files
+
+The coordinator tracks one budget per change in the private checkpoint and indexes completed attempts in `review-budgets.sqlite` in the same profile directory. Back up the whole profile directory, including the dated run reports and private `review-<change-id>.json` files. These small files record issue numbers and the last saved attempt so a rebuild can detect missing history. A new run repairs a missing final archive from the finished checkpoint before replacing it. Conflicting copies require inspection. The index imports older reports once and tracks attempts in sequence, so identical timestamps cannot reopen a stopped change.
+
+Requeueing the same number or resuming a checkpoint keeps that budget. When an authorized issue replaces an earlier guarded issue, add `"continues": 7` to its JSON, using the earlier issue number. This links review history only. It grants no permission to queue work or reuse an approval. Keep the reports and issue numbers intact. A missing or inconsistent predecessor blocks the attempt. Both the implementer and independent reviewer receive open findings and reproduction evidence as untrusted context. Unlinked new numbers are independent, even with identical titles.
+
+- Astra records the acceptance criterion, failing scenario and reproduction evidence for each release blocker. If the same blocker survives two attempted fixes or Astra requests changes three times, the batch stops. A lower `--rounds` value takes precedence across the entire change. Self-development requires a weekly reserve of at least 30% on start and resume.
+- Sol has four fixes in total, including fixes for failed tests and repeat implementations after a change request. The existing limit of three test fixes per round still applies. A change also allows at most two updates from main and twelve worker calls, including triage and rechecks. A call reserved before an interruption counts even if the worker never finishes. Time, battery and usage limits still apply.
+- **Architecture review required** ends the batch and disables requeue for the blocked issue. Inspect `items[].reviewGuard` in the private report for the scope, revisions, open examples, resolved findings, last checks, time and next action. Elapsed time includes pauses. Worker time counts returned calls. The dashboard shows the stop without exposing private evidence.
+
+There is no automatic reset. Before starting a redesigned change, record the design decision, revised scope and new budget, then obtain explicit authorization. A linked replacement stays blocked. A new candidate still needs independent review of the exact tested commit and separate human approval for installation. Earlier in-flight checkpoints without a budget require manual assessment.
 
 ## Delivery modes
 
@@ -55,7 +219,7 @@ Sol uses **High** reasoning effort for implementation, fixes and read-only reche
 
 Queue items by hand or sort by priority and creation date. Use **Apply to queue** to persist picker ordering. Dragging respects dependencies. Each pick reads GitHub again. One workflow runs per target state directory. Avoid overlapping runs on the same checkout. All processes using the same Codex account share its usage allowance.
 
-Pause at a stage boundary, stop after an issue, or stop immediately and preserve a checkpoint. Resume verifies saved work before continuing. Allow up to three Sol test fixes before Astra review. Review changes require another passing run and fresh approval. Time, battery and remaining usage limits apply throughout. AC power bypasses the battery floor. Usage readings may lag, so leave a buffer.
+Pause at a stage boundary, stop after an issue, or stop immediately and preserve a checkpoint. A fresh run cannot take over an unfinished batch. Resume verifies saved work and restores the original settings. Use `--resume` without new run options. Resuming an expired batch renews its time allowance. Allow up to three Sol test fixes before each Astra review. Review changes require another passing run and fresh approval. Time, battery and remaining usage limits apply throughout. AC power bypasses the battery floor. Usage readings may lag, so leave a buffer.
 
 ```sh
 npm run runner -- --profile api --plan
@@ -70,6 +234,32 @@ A direct-mode draft blocked by conflicts can be requeued with `--queue-rebase NU
 
 Reports and locks live in a private per-target directory under `~/.automated-development`. The CLI prints its path. Protect reports like source code. Bind the dashboard to loopback only. Never expose its port to a network.
 
+### Private Inbox
+
+New local Inbox runs use version 1 message IDs. The runner saves each ID along with its source before attempting a notification. A run retains its ID when resumed, even though the control session changes. Each issue attempt has its own ID. Stage starts and results have separate receipts. New attempts, retries and revisions start unread, even when the clock and text match. Restoring earlier events or moving a reply from the queue into a report preserves its read state.
+
+The dashboard checks the entire selection against current history before marking anything read. Messages arriving during selection remain unread. If two copies disagree on who owns an ID, Inbox withholds the conflicting copies. Keep the private reports intact for inspection. Reading a question leaves it pending until the queue changes.
+
+New dated archives include the run ID after the timestamp so runs started at the same instant can coexist. Existing reports and receipts stay in place. Runs already in progress without IDs continue using the older format. An older coordinator cannot read the new archive filenames after rollback.
+
+When importing older reports, Inbox and Activity collapse repeated copies of the same check outcome across pause and resume. The original result keeps its read receipt even if the runner advanced the fix counters before pausing. A new check after a fix, an update or in a new round gets its own entry.
+
+Local delivery profiles without Slack have an **Inbox** on the loopback dashboard. Both GitHub-backed local queues and local issue files use the same view. **Issues** groups messages across batches. Search by title, number or displayed text. Opening a search result shows matching messages, even deep in a thread. Clear the search to see the full conversation. **Runs** shows batch outcomes separately. **Activity** and **Needs input** still show the latest run and current queue. Use **Mark read** for one entry or **Mark displayed read** for the visible page. The dashboard loads 200 entries at a time. Use **Load earlier history** to extend the search window. Unread and pending counts include earlier pages. An unsent reply stays in the current tab during dashboard updates and is restored only for the same question. Closing or reloading the page clears it. Read receipts belong to the profile. A new arrival stays unread, and the question stays open until the queue changes.
+
+**Answer and requeue** is available while idle on a current, verifiable question. Only the safe first question line is shown. The complete handoff, including any private report after that line, is checked for changes. Answer with short plain text (up to 480 characters). Omit credentials, paths, commands, prompts and output. The dashboard rejects recognizable passwords, passcodes, PINs, authentication codes and HTTP Basic values. It also filters these from titles and summaries. The filter can reject ordinary phrases that resemble credentials. Rephrase the answer if needed. The form keeps a draft during a temporary disconnect while the same question stays open. Reloading the browser discards unsent text. The dashboard checks the pending question, issue, discussion, related scope, dependencies and queue eligibility again. If submission is interrupted, refresh and check the thread and Ready state before retrying. A local writer lock serializes queue changes with the runner. The reply and Ready state commit together. The next separately started run checks scope again and uses the private clarification as untrusted context at fresh triage. No worker starts on submit. All normal approval, review, testing and human installation gates apply. For older, changed or withheld questions, inspect the private report, update the task through its normal source and use ordinary Requeue when eligible.
+
+If scope or discussion changes after submission, the runner cancels the stale Ready entry at claim time and keeps the reply in private history. Review the updated task and explicitly add it to the queue again. The new claim starts without the old answer.
+
+The local queue ignores direct-delivery review history. If the newest attempt for a paused issue belongs to a different profile or delivery mode, the dashboard blocks retries from older reports. Inspect the private state before retrying. An active worker that predates checkpoints supports only **Stop**. It cannot pause, resume or restart automatically. If the dashboard cannot validate the saved run controls, it disables run actions. Inspect the checkpoint before continuing.
+
+During local checks, **Activity** updates the last action time for test image preparation, isolated database startup, workspace type checks and recognized npm scripts from the profile. It omits arbitrary test output and screens edited filenames for recognizable credentials. Each completed check run gets one short outcome in the issue thread, even across a pause and resume or an immediate advance of main. The updated revision still requires fresh checks and review. Older archives may lack outcomes that the runner never saved.
+
+While browsing Inbox by keyboard, automatic refresh keeps focus on the same issue or individual read button while it remains available. If arrivals move that entry or an open question into earlier history, the dashboard loads the additional pages automatically. During search, it follows the focused issue until it finds a matching message. Drafts stay with the same verified question. Incoming messages retain their own unread state.
+
+**macOS alerts** is off by default. Enable it per profile in Inbox. The runner attempts generic clarification, block, stop and completion alerts with the profile port, even after the dashboard closes. macOS notification settings and Focus can prevent display. Delivery is best effort and each attempt is consumed at checkpoint time, including denial or interruption. Refresh, restart and archive import are silent.
+
+The existing private state directory holds the queue, read receipts, preference, `latest.json` and dated reports. Replies can enter local worker context. Protect these files like source code. Use `npm run runner -- --profile NAME --report` for the local report location. History reads the checkpoint and attributable local archives in place. Missing events cannot be reconstructed. Damaged, foreign, oversized (over 32 MiB) or ambiguous archives are skipped. Only reports with the current profile fingerprint and local delivery evidence are included. Older reports without a binding, and reports from before a profile configuration change that changed its fingerprint, are omitted. Older questions in matching reports can be read without reply authority. A newer unverified attempt prevents answering from an older copy. The dashboard caches filtered history in memory and checks file metadata for changes. Each status refresh still enumerates the state directory. The dashboard filters short plain-text summaries and falls back to fixed categories for complex details. Plain-text filtering can miss sensitive information in ordinary words. Keep private details out of titles, question lines and replies. Consult the private files for complete evidence.
+
 ## Optional integrations for direct delivery
 
 These are disabled by default. Add the relevant object to the ignored profile and restart. Use independent credentials and a dedicated destination for each project.
@@ -80,4 +270,4 @@ These are disabled by default. Add the relevant object to the ignored profile an
 
 ## Test the runner
 
-Run `npm test` for the offline suites and `npm run test:ui` for an isolated headless dashboard with fictional issues. The browser test uses installed Chrome or Playwright Chromium. No target profile is needed for these suites.
+Run `npm test` for the offline suites and `npm run test:ui` for an isolated headless dashboard with fictional issues. Inbox regressions use temporary state directories, fictional local and read-only queues and an injected alert sender. The UI fixture exercises keyboard use, narrow screens, offline drafts, read receipts, replies and alert settings. Native delivery requires separate authorized macOS verification. The browser test uses installed Chrome or Playwright Chromium. No target profile is needed for these suites.

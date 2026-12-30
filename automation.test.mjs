@@ -12,6 +12,7 @@ import { slack, slackTeam, slackChannel, provisionEnv, readSlackSettings, sendTh
 import { slackThreads, threadMessage } from './slack-threads.mjs';
 import { passedLocally, Github, verifyPR, verifyVerdict, cleanReport, web, repo } from './github.mjs';
 import { processIssue } from './workflow.mjs';
+import { reportSaver, restoreReview } from './runner.mjs';
 import { allowedFile } from './workspace.mjs';
 import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
 import { restoredConfig } from './run-controls.mjs';
@@ -301,6 +302,28 @@ test('dashboard rejects foreign origins, missing markers and invalid run argumen
       body: '{}',
     });
     assert.equal(stale.status, 403);
+    assert.equal(calls, 0);
+    const profile = {
+      origin,
+      'content-type': 'application/json',
+      'x-automation': 'dashboard',
+      'x-profile': fingerprint,
+    };
+    for (const route of ['answer', 'read', 'alerts', 'history']) {
+      for (const headers of [
+        { ...profile, origin: 'https://other.example' },
+        { ...profile, 'x-profile': 'stale' },
+        { ...profile, 'x-automation': '' },
+        { ...profile, 'content-type': 'text/plain' },
+      ]) {
+        const denied = await fetch(origin + '/api/' + route, { method: 'POST', headers, body: '{}' });
+        assert.ok([403, 404].includes(denied.status));
+      }
+    }
+    const oversized = await fetch(origin + '/api/answer', {
+      method: 'POST', headers: profile, body: JSON.stringify({ answer: 'a'.repeat(2048) }),
+    });
+    assert.equal(oversized.status, 400);
     assert.equal(calls, 0);
     const ok = await fetch(origin + '/api/stop', {
       method: 'POST',
@@ -1006,6 +1029,36 @@ test('Resume targets the archived draft only with current settings and no ready 
   assert.throws(() => launchArgs('resume-issue', body, []));
   assert.throws(() => options(['--resume-issue', '11@bad']));
   assert.throws(() => options(['--resume-issue', '11@' + body.head, '--resume']));
+});
+
+test('Resume checkpoints the verified draft once before reporting new stage transitions', async () => {
+  const { gh, workspace, item, read } = await archivedFixture();
+  const report = { items: [], events: [] };
+  const checkpoints = [];
+  const stages = [];
+  const save = reportSaver(report, () => checkpoints.push(structuredClone(report)), (message) => stages.push(message));
+  const config = { resumeIssue: item.number, resumeHead: item.head };
+  const signal = new AbortController().signal;
+  const recovery = { gh, workspace, config, signal, report, save, read };
+  await assert.rejects(restoreReview({ ...recovery, config: { ...config, resumeHead: 'f'.repeat(40) } }));
+  await assert.rejects(restoreReview({ ...recovery, signal: AbortSignal.abort() }), { name: 'AbortError' });
+  assert.deepEqual(report.items, []);
+  assert.deepEqual(checkpoints, []);
+  await restoreReview(recovery);
+  assert.equal(checkpoints.length, 1);
+  const [saved] = checkpoints[0].items;
+  assert.equal(saved.head, item.head);
+  assert.equal(saved.checkpoint.step, 'local');
+  assert.equal(saved.checkpoint.authorized, true);
+  assert.equal(saved.status, 'stopped');
+  assert.equal(checkpoints[0].items.length, 1);
+  assert.deepEqual(checkpoints[0].events, []);
+  assert.deepEqual(stages, []);
+  report.items[0].status = 'running';
+  save();
+  save();
+  assert.deepEqual(stages, ['#11 local running']);
+  assert.equal(report.events.length, 1);
 });
 
 test('Resume rechecks the existing PR and routes a failed check to Sol before Astra', async () => {

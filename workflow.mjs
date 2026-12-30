@@ -1,12 +1,16 @@
-import { settings } from './settings.mjs';
+import { questionKey, prose } from './inbox.mjs';
+import { fingerprint, settings } from './settings.mjs';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
 import { names, prefix, dependencies, priority, relatedPull } from './issue-selector.mjs';
 
+import { blockerContext, HistoryConflict, openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
+
 const maxTestFixes = 3;
 const record = (i) => ({
   number: i.number,
+  ...(i.continues !== undefined && { continues: i.continues }),
   title: i.title,
   body: i.body,
   state: i.state,
@@ -37,6 +41,7 @@ async function context(gh, issue, cutoff) {
 }
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const claimDigest = (issue) => digest(record(issue));
 
 export async function scopeSnapshot(gh, issue, item, cutoff) {
   const data = await context(gh, issue, cutoff);
@@ -61,7 +66,7 @@ export async function processIssue(item, issue, ctx) {
   const cp = (item.checkpoint ??= { step: 'claim' });
   item.handoffs ??= [];
   item.priority = priority(issue)[0];
-  item.url = web + '/issues/' + n;
+  item.url = gh.localIssues ? 'local issue #' + n : web + '/issues/' + n;
   const next = (step) => {
     cp.step = step;
     save();
@@ -69,14 +74,15 @@ export async function processIssue(item, issue, ctx) {
   const state = async (target) => {
     if (item.label === target) return;
     cp.transition = { from: item.label ?? 'ready', to: target };
+    if (target === 'needs-input' && gh.local) cp.transition.question = questionKey(item);
     save();
-    await gh.setState(n, target, cp.transition.from);
+    await gh.setState(n, target, cp.transition.from, undefined, cp.transition);
     item.label = target;
     delete cp.transition;
     save();
   };
   const post = async (role, status, body) => {
-    if (gh.local) return gh.handoff(item, role, status, body);
+    if (gh.local) return gh.handoff(item, role, status, body, recovering);
     const message = gh.message(item, role, status, body);
     const sent = item.handoffs.find((h) => h.n === message.n && h.body === message.body);
     if (sent) return sent.url;
@@ -148,6 +154,26 @@ export async function processIssue(item, issue, ctx) {
 
   const { data, hash } = await scopeSnapshot(gh, issue, item);
   check(!cp.scope || cp.scope === hash, 'Scope, prerequisites or discussion changed since checkpoint');
+  const claiming = cp.step === 'claim' && (!item.label || item.label === 'ready');
+  if (gh.local && claiming && gh.record) {
+    const { reply } = gh.record(n);
+    check(!reply || reply.binding === fingerprint, 'Private clarification belongs to another profile');
+    item.reply = reply;
+  }
+  if (item.reply) {
+    const reply = item.reply;
+    const valid =
+      gh.local && reply.binding === fingerprint && reply.number === n && reply.scope === hash &&
+      typeof reply.prompt === 'string' && !!reply.prompt && prose(reply.prompt, 499) === reply.prompt &&
+      typeof reply.answer === 'string' && !!reply.answer && prose(reply.answer) === reply.answer;
+    if (!valid) {
+      delete item.reply;
+      // Under the runner's writer lock, cancel only an unclaimed Ready entry.
+      // Normal removal archives the reply and requires a fresh explicit queue.
+      if (gh.local && claiming) await gh.setState(n, null, 'ready');
+      throw Error('Private clarification no longer matches the original scope');
+    }
+  }
   cp.scope = hash;
   const existing = (await gh.list('pulls?state=open')).filter(
     (p) => relatedPull(n, p) || (p.head?.ref === item.branch && item.branch),
@@ -166,7 +192,18 @@ export async function processIssue(item, issue, ctx) {
       existing.map((p) => p.html_url).join(' ') +
       '. Resume manually to preserve review history',
   );
-  if (!cp.authorized) {
+  if (claiming) {
+    const fresh = await gh.issue(n);
+    check(
+      fresh.number === n &&
+        fresh.state === 'open' &&
+        !fresh.pull_request &&
+        same(record(fresh), data.issue) &&
+        (!item.claim || item.claim === claimDigest(fresh)),
+      'Issue changed before claim',
+    );
+  }
+  if (claiming || !cp.authorized) {
     await gh.queuedByOwner(n);
     cp.authorized = true;
     save();
@@ -218,19 +255,68 @@ export async function processIssue(item, issue, ctx) {
     }
   }
   ctx.onVerified?.();
+  let guard;
+  if (gh.localIssues) {
+    if (cp.step !== 'guard-rejected') {
+      try {
+        guard = openGuard(gh.dir, item, issue, config, ctx.earlier);
+      } catch (error) {
+        // Storage failures belong to the run. Preserve the claim and leave
+        // this and all other ready issues untouched until an explicit resume.
+        if (!(error instanceof HistoryConflict)) {
+          ctx.suspend?.(error);
+          throw error;
+        }
+        if (!claiming) throw error;
+        // Persist the refusal before changing the verified ready label.
+        // Recovery must finish this transition without retrying admission.
+        cp.refusal = error.message;
+        next('guard-rejected');
+      }
+    }
+    if (cp.step === 'guard-rejected') {
+      item.reason = cp.refusal;
+      await post('Coordinator', 'BLOCKED', 'Inspect local review history before retrying.');
+      await state('blocked');
+      item.status = 'blocked';
+      delete item.checkpoint;
+      save();
+      return;
+    }
+  }
+  const escalate = (reason) => {
+    cp.emitArchitecture = !guard.decision;
+    item.reason = stopReview(guard, reason, item);
+    next('architecture');
+  };
   const ask = async (stage, extra = {}) => {
     item.stage = stage;
     item.activity = null;
-    save();
+    save([], { beginExecution: true });
     await scope();
+    if (item.reply && stage === 'triage') await related();
+    const inherited = guard?.open.length && ['implement', 'fix', 'review'].includes(stage)
+      ? blockerContext(guard) : undefined;
+    // Reserve the invocation in the checkpoint before starting any process.
+    if (guard) {
+      guard.calls++;
+      if (stage === 'fix' || (stage === 'implement' && guard.requests)) guard.fixes++;
+      save();
+    }
+    const started = Date.now();
     const result = await worker(
       stage,
       {
         ...data,
+        ...(stage === 'triage' && item.reply
+          ? { untrustedClarification: { question: item.reply.prompt, answer: item.reply.answer } }
+          : {}),
         base: item.base,
         head: item.head,
         round: item.round,
         handoffs: item.handoffs,
+        ...(guard && stage === 'review' && { openBlockers: guard.open.map(({ key }) => key) }),
+        ...(inherited && { untrustedBlockers: inherited }),
         ...extra,
         ...(recovering && ['implement', 'fix'].includes(stage)
           ? { resume: 'Inspect and continue partial edits in this worktree. Preserve unrelated work.' }
@@ -238,6 +324,7 @@ export async function processIssue(item, issue, ctx) {
       },
       item.path,
     );
+    if (guard) guard.workerMs += Math.max(0, Date.now() - started);
     item.activity = null;
     await scope();
     if (result.status === 'BLOCKED') {
@@ -248,15 +335,19 @@ export async function processIssue(item, issue, ctx) {
     return result;
   };
   const stores = async (stage, step, extra) => {
-    cp.result = await ask(stage, extra);
+    const result = await ask(stage, extra);
+    // Validate worker-supplied evidence before writing it into a checkpoint.
+    if (guard && stage === 'review') reviewFindings(result);
+    cp.result = result;
     next(step);
   };
-  const updateIfNeeded = async () => {
+  const updateIfNeeded = async (fixAfterUpdate = false) => {
     if (gh.local) {
       if ((await workspace.currentMain(item)) === item.base) return false;
       await scope();
       await related();
       cp.prior = { head: item.head, base: item.base, sol: cp.sol };
+      if (fixAfterUpdate) cp.pendingFix = true;
       item.stage = 'update';
       item.ci = undefined;
       next('update');
@@ -290,7 +381,22 @@ export async function processIssue(item, issue, ctx) {
     // Keep the GitHub handoff and its associated state transition together.
     if (['triage', 'code', 'local', 'checked', 'review', 'merge', 'update', 'recheck'].includes(cp.step))
       boundary();
+    if (guard && cp.step !== 'architecture') {
+      const reserved = cp.step === 'update' && (cp.updateReserved || cp.push);
+      const reason = stopReason(guard, reserved ? 'recheck' : cp.step);
+      if (reason) escalate(reason);
+    }
     switch (cp.step) {
+      case 'architecture': {
+        check(guard?.decision && guard.stop, 'Missing review stop');
+        item.reason = stopReview(guard, guard.stop, item);
+        if (cp.emitArchitecture) await post('Coordinator', 'BLOCKED', item.reason);
+        await state('blocked');
+        item.status = 'blocked';
+        delete item.checkpoint;
+        save();
+        return;
+      }
       case 'claim':
         await state('running');
         if (!item.path) await workspace.create(item);
@@ -304,6 +410,7 @@ export async function processIssue(item, issue, ctx) {
         cp.decision = await post('Astra', a.status, a.report);
         if (a.status === 'NEEDS_CLARIFICATION') {
           item.reason = a.report;
+          if (gh.local) item.question ??= { scope: cp.scope, nonce: crypto.randomUUID() };
           await state('needs-input');
           item.status = 'needs-input';
           delete item.checkpoint;
@@ -311,6 +418,7 @@ export async function processIssue(item, issue, ctx) {
           return;
         }
         check(a.status === 'READY', 'No Astra readiness verdict');
+        if (guard) guard.scopes.push({ number: n, scope: cp.scope, base: item.base, acceptance: a.report });
         await post(
           'Sol',
           'STARTED',
@@ -401,7 +509,13 @@ export async function processIssue(item, issue, ctx) {
         break;
       }
       case 'update':
+        if (guard && !cp.updateReserved && !cp.push) {
+          cp.updateReserved = true;
+          guard.updates++;
+          save();
+        }
         cp.paths = await workspace.updateMain(item, save);
+        delete cp.updateReserved;
         delete cp.push;
         item.round++;
         next('recheck');
@@ -429,13 +543,17 @@ export async function processIssue(item, issue, ctx) {
             '`. Earlier checks and approvals do not apply to this revision.\n\n' +
             cp.result.report,
         );
-        next('local');
+        // A read-only recheck cannot satisfy an outstanding change request.
+        if (cp.pendingFix) {
+          delete cp.pendingFix;
+          next('code');
+        } else next('local');
         break;
       case 'local':
         if (await updateIfNeeded()) break;
         item.stage = 'local';
         item.ci = undefined;
-        save();
+        save([], { beginExecution: true });
         item.ci = await workspace.test(item, config.checkMinutes, (activity) => {
           item.activity = activity;
           item.lastActivity = new Date().toISOString();
@@ -443,7 +561,14 @@ export async function processIssue(item, issue, ctx) {
         });
         item.activity = null;
         check(item.ci.head === item.head, 'Local results refer to a different commit');
-        next('checked');
+        if (guard) {
+          const { head, steps = [], failed } = item.ci;
+          guard.tested = { head, steps, ...(failed && { failed }) };
+        }
+        // Only this invocation completed checks. Later saves of the checkpoint
+        // (including a pause and resume) must not emit the same outcome.
+        cp.step = 'checked';
+        save([], { completedChecks: true });
         break;
       case 'checked': {
         if (await updateIfNeeded()) break;
@@ -457,6 +582,11 @@ export async function processIssue(item, issue, ctx) {
           'Incomplete local verification',
         );
         const failure = 'Local `npm run ' + item.ci.failed + '` failed on `' + item.head + '`. ';
+        const limit = guard && stopReason(guard, 'code');
+        if (guard && (item.testFix >= maxTestFixes || limit)) {
+          escalate(limit ?? 'Test fix limit reached');
+          break;
+        }
         if (item.testFix >= maxTestFixes) {
           item.reason =
             failure + 'Sol exhausted all three test fixes. Inspect the local report before resuming.';
@@ -486,12 +616,17 @@ export async function processIssue(item, issue, ctx) {
       case 'review':
         check(passedLocally(item), 'Missing passing local tests');
         if (await updateIfNeeded()) break;
+        delete cp.reviewRecorded;
         await stores('review', 'verdict', { paths: cp.paths, ci: item.ci, sol: cp.sol });
         break;
       case 'verdict': {
-        if (await updateIfNeeded()) break;
         const review = cp.result;
+        // Count requests against the revision Astra actually inspected even
+        // when main advanced during review. Never accept stale approval.
+        const countBeforeUpdate = guard && review.status === 'REQUEST_CHANGES';
+        if (!countBeforeUpdate && await updateIfNeeded()) break;
         check(passedLocally(item), 'Missing passing local tests');
+        const findings = guard && reviewFindings(review);
         cp.previous = await post(
           'Astra',
           review.status,
@@ -502,10 +637,20 @@ export async function processIssue(item, issue, ctx) {
             '.\n\n' +
             review.report,
         );
+        if (guard && !cp.reviewRecorded) {
+          recordReview(guard, item, review, findings);
+          cp.reviewRecorded = true;
+          const reason = stopReason(guard, countBeforeUpdate ? 'code' : 'verdict');
+          if (reason) {
+            escalate(reason);
+            break;
+          }
+        }
         if (review.status === 'REQUEST_CHANGES') {
-          check(item.reviewRound < config.maxRounds, 'Review round limit reached');
+          if (!guard) check(item.reviewRound < config.maxRounds, 'Review round limit reached');
           item.reviewRound++;
           item.testFix = 0;
+          if (countBeforeUpdate && await updateIfNeeded(true)) break;
           item.round++;
           next('code');
           break;
@@ -514,8 +659,12 @@ export async function processIssue(item, issue, ctx) {
         if (gh.local) {
           await scope();
           await related();
-          await state('reviewed');
-          item.status = 'reviewed';
+          const status = settings.selfDevelopment ? 'human-review' : 'reviewed';
+          await state(status);
+          item.status = status;
+          if (settings.selfDevelopment)
+            item.reason =
+              'Human approval required before installation. The running coordinator is unchanged.';
           delete item.checkpoint;
           save();
           return;

@@ -1,4 +1,9 @@
 import { settings, owner, name, fingerprint } from './settings.mjs';
+import { scopeSnapshot } from './workflow.mjs';
+import {
+  architectureReview, localInbox, localReport, inbox, historyReader, inboxPage, updateInbox, questionKey, prose, publicLabel, publicReport, publicIssues, handoffView,
+} from './inbox.mjs';
+import { claimWriter } from './reporter.mjs';
 import { client } from './local-queue.mjs';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
@@ -18,13 +23,12 @@ import {
 } from './issue-selector.mjs';
 import { usageClient, readPower, checkPower, selectModels } from './budget-monitor.mjs';
 import { archivedReviews, stoppedReview, withRebases, consumePin } from './resume-issue.mjs';
-import { controlStatus } from './run-controls.mjs';
+import { controlStatus, protocol } from './run-controls.mjs';
 import {
   running,
   requestControl,
   commands,
   lastRun,
-  latest,
   pausedAttempts,
   slack,
   slackChannel,
@@ -122,6 +126,8 @@ const paused = (state) => state === 'needs-input' || state === 'blocked';
 
 function queueInfo(i, byNumber, attempt, pulls) {
   const state = statusOf(i);
+  if (state === 'blocked' && attempt?.reviewGuard?.decision)
+    return { reason: architectureReview, canRequeue: false };
   if (state === 'review' && stoppedReview(attempt, i.number)) {
     return {
       pr: attempt.pr,
@@ -155,7 +161,7 @@ function queueInfo(i, byNumber, attempt, pulls) {
   const handoff = attempt?.handoffs?.at(-1);
   const reportUrl = handoff?.local ? undefined : handoff?.url;
   if (
-    (state === 'blocked' && !attempt) ||
+    attempt === null || (state === 'blocked' && !attempt) ||
     (attempt && (attempt.stage !== 'triage' || attempt.status !== state || attempt.head))
   ) {
     return { reason: 'Check the previous run and branch before resuming manually.', reportUrl };
@@ -218,7 +224,19 @@ export function issueView(issues, attempts = new Map()) {
     .sort((a, b) => a.order - b.order || a.priority?.localeCompare(b.priority) || a.number - b.number);
 }
 
-export async function editQueue(gh, inventory, op, data, readAttempts = pausedAttempts) {
+function queueAttempts(gh, numbers) {
+  if (!gh.local) return pausedAttempts(numbers);
+  return pausedAttempts(numbers, gh.dir, false, localReport, (prior, item) => {
+    const record = gh.record(item.number);
+    if (record.state === 'needs-input' && record.question)
+      return questionKey(item) === record.question ? item : prior;
+    if (item.reviewGuard?.decision) return item;
+    if (prior.reviewGuard?.decision) return prior;
+    return (item.reviewGuard?.generation ?? 0) > (prior.reviewGuard?.generation ?? 0) ? item : prior;
+  });
+}
+
+export async function editQueue(gh, inventory, op, data, readAttempts, answer) {
   const n = data.number;
   check(Number.isSafeInteger(n) && n > 0, 'Expected an issue number');
   check(op === 'queue' || op === 'remove', 'Unknown command');
@@ -234,25 +252,48 @@ export async function editQueue(gh, inventory, op, data, readAttempts = pausedAt
     const pulls = retry || waiting ? await gh.list('pulls?state=open') : [];
     const current = await gh.issue(n);
     check(current.state === 'open' && !current.pull_request, 'Issue unavailable');
-    const pin = op === 'remove' && withRebases([current])[0].rebasePin;
+    const pin = op === 'remove' && !gh.local && withRebases([current])[0].rebasePin;
     const expected = op === 'remove' ? (pin ? 'review' : 'ready') : retry ? data.from : undefined;
     check(
       statusOf(current) === expected &&
         names(current).filter((l) => l.startsWith(prefix)).length === (expected ? 1 : 0),
       'Queue status changed. Refresh and try again.',
     );
+    let transition;
     if (op === 'queue') {
-      const attempt = retry ? readAttempts([n]).get(n) : undefined;
+      const history = readAttempts ?? ((numbers) => queueAttempts(gh, numbers));
+      const attempt = retry ? history([n]).get(n) : undefined;
       const info = queueInfo(current, new Map(all.map((i) => [i.number, i])), attempt, pulls);
       check(!retry || info.canRequeue, info.reason);
       check(!info.reason || (waiting && info.waitFor === data.waitFor), info.reason);
       check(info.waitFor === data.waitFor, 'Dependencies changed. Refresh and try again.');
+      if (answer) {
+        const prompt = handoffView(attempt, attempt?.handoffs?.at(-1))?.summary;
+        check(gh.local && retry && expected === 'needs-input' && !info.reason &&
+          attempt?.number === n && !attempt.checkpoint && !attempt.head &&
+          questionKey(attempt) === answer.question && !!prompt &&
+          typeof answer.answer === 'string' && !!answer.answer && prose(answer.answer) === answer.answer,
+          'Invalid clarification');
+        const scope = attempt.question.scope;
+        transition = {
+          reply: {
+            number: n, binding: fingerprint, question: answer.question, scope,
+            prompt, answer: answer.answer, time: new Date().toISOString(),
+          },
+          async verify(fresh) {
+            check(fresh.state === 'open' && !fresh.pull_request &&
+              (await scopeSnapshot(gh, fresh, attempt)).hash === scope,
+              'Question scope changed');
+          },
+        };
+      }
     }
     const updated = await gh.setState(
       n,
       op === 'queue' ? 'ready' : pin ? 'blocked' : null,
       expected ?? null,
       current,
+      transition,
     );
     if (pin) consumePin(n, pin.head);
     const snapshot = all.map((i) => (i.number === n ? updated : i));
@@ -264,8 +305,53 @@ export async function editQueue(gh, inventory, op, data, readAttempts = pausedAt
   }
 }
 
-export function localDashboard() {
-  const gh = client();
+export async function answerQuestion(gh, inventory, data) {
+  check(gh.local && Number.isSafeInteger(data.number) && data.number > 0 &&
+    typeof data.question === 'string' && /^[a-f0-9]{64}$/.test(data.question), 'Invalid question');
+  const unlock = claimWriter(gh.dir);
+  try {
+    const message = inbox(gh.dir).messages.find((m) =>
+      m.number === data.number && m.question === data.question);
+    check(message, 'Question changed');
+    await editQueue(gh, inventory, 'queue', { number: data.number, from: 'needs-input' }, undefined, data);
+  } finally {
+    unlock();
+  }
+}
+
+function localControl(report, live, read) {
+  if (report === undefined) return controlStatus(undefined, live, read);
+  const unavailable = { mode: 'unavailable' };
+  if (typeof report?.finished === 'string' && Number.isFinite(Date.parse(report.finished)))
+    return controlStatus(undefined, live, read);
+  // Pre-checkpoint workers accept only a sessionless Stop via the runner lock.
+  if (live && Array.isArray(report?.items) && report.finished === undefined &&
+      report.protocol === undefined && report.session === undefined &&
+      (report.binding === undefined || localReport(report))) return controlStatus(report, live, read);
+  if (!localReport(report) || report.finished !== undefined || report.protocol !== protocol ||
+      typeof report.session !== 'string' ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(report.session) ||
+      !['paused', 'stopped', undefined].includes(report.suspended) ||
+      !Number.isFinite(report.deadline) || report.deadline <= 0 ||
+      (report.suspendedAt !== undefined && !Number.isSafeInteger(report.suspendedAt))) return unavailable;
+  return controlStatus(report, live, read);
+}
+
+export function localDashboard({
+  gh = client(), privateView = localInbox, readRun = lastRun, isRunning = running,
+  usage = usageClient, power = readPower, readCommand = commands.read, sendCommand = requestControl,
+} = {}) {
+  const history = historyReader(gh.dir);
+  function checkpoint() {
+    try {
+      return readRun();
+    } catch (err) {
+      if (err.code === 'ENOENT') return;
+      // Keep a damaged local run distinct from a missing (idle) checkpoint.
+      if (privateView && err instanceof SyntaxError) return null;
+      throw err;
+    }
+  }
   let child,
     busy = false;
   const inventory = cached(45000, async () => {
@@ -274,7 +360,7 @@ export function localDashboard() {
     // Reconcile manual queue changes and older pickup threads without delaying the dashboard.
     let items;
     try {
-      items = latest().items;
+      items = checkpoint()?.items;
     } catch {}
     if (settings.slack && !gh.local)
       void syncPickups(issues, items).catch(() => console.warn('Could not refresh Slack pickup markers.'));
@@ -287,30 +373,37 @@ export function localDashboard() {
   let previous, attempts;
   const view = (issues) => {
     if (issues && issues !== previous) {
-      attempts = pausedAttempts(
+      attempts = queueAttempts(
+        gh,
         issues.filter((i) => i.state === 'open' && paused(statusOf(i))).map((i) => i.number),
       );
-      const reviews = issues
-        .filter((i) => i.state === 'open' && statusOf(i) === 'review')
-        .map((i) => i.number);
-      for (const [n, item] of archivedReviews(reviews)) attempts.set(n, item);
+      // Local delivery has no PR reviews or queued rebase pins.
+      if (!gh.local) {
+        const reviews = issues
+          .filter((i) => i.state === 'open' && statusOf(i) === 'review')
+          .map((i) => i.number);
+        for (const [n, item] of archivedReviews(reviews)) attempts.set(n, item);
+      }
       previous = issues;
     }
-    return issueView(issues && withRebases(issues), attempts);
+    const rows = issueView(gh.local ? issues : issues && withRebases(issues), attempts);
+    return privateView && rows ? publicIssues(rows) : rows;
   };
   const queue = async () => view(await inventory());
   queue.invalidate = inventory.invalidate;
   const account = cached(60000, async () => {
-    const client = await usageClient();
+    const client = await usage();
     try {
       return { left: await client.read(), models: selectModels(await client.models()) };
     } finally {
       client.close();
     }
   });
-  const mac = cached(15000, readPower);
-  const active = () => Boolean(child) || running();
-  const status = () => controlStatus(lastRun(), active(), commands.read);
+  const mac = cached(15000, power);
+  const active = () => Boolean(child) || isRunning();
+  const controls = (report, live) => privateView
+    ? localControl(report, live, readCommand) : controlStatus(report, live, readCommand);
+  const status = () => controls(checkpoint(), active());
   function launch(args) {
     check(!active(), 'Another worker is active');
     child = spawn(process.execPath, [entry, ...args], { cwd: root, detached: true, stdio: 'ignore' });
@@ -326,26 +419,24 @@ export function localDashboard() {
   return {
     invalidateQueue: inventory.invalidate,
     recover() {
-      if (!active() && status().auto) launch(['--recover']);
+      if (!settings.selfDevelopment && !active() && status().auto) launch(['--recover']);
     },
     async status() {
       const [issues, usage, power, labels] = await Promise.all([queue(), account(), mac(), repoLabels()]);
-      let report;
-      try {
-        report = latest();
-      } catch (err) {
-        if (err.code !== 'ENOENT') throw err;
-      }
+      let report = checkpoint();
       const live = active();
+      const control = controls(report, live);
+      if (privateView && !localReport(report)) report = undefined;
       return {
         live,
-        control: controlStatus(report, live, commands.read),
-        labels,
+        inbox: privateView ? inboxPage(history()) : undefined,
+        control,
+        labels: privateView ? labels?.filter(publicLabel) : labels,
         issues,
         battery: power?.battery ?? null,
         onAC: power?.onAC === true,
         usage,
-        report: report && {
+        report: report && privateView ? publicReport(report) : report && {
           started: report.started,
           deadline: report.deadline,
           finished: report.finished,
@@ -387,7 +478,7 @@ export function localDashboard() {
               lastActivity,
               checkpoint: checkpoint?.step,
               reports: handoffs?.map((h) =>
-                h.local ? { title: h.body, head: h.head } : { title: h.body.split('\n')[0], url: h.url },
+                h.local ? { title: 'Private handoff' } : { title: h.body.split('\n')[0], url: h.url },
               ),
             }),
           ),
@@ -395,9 +486,31 @@ export function localDashboard() {
       };
     },
     async action(op, data) {
+      if (['history', 'read', 'alerts', 'answer'].includes(op)) {
+        check(privateView && gh.local, 'Local inbox unavailable');
+        if (op === 'history') {
+          check(typeof data.before === 'string' && /^[a-f0-9]{64}$/.test(data.before), 'Invalid cursor');
+          return { inbox: inboxPage(history(data.version), data.before) };
+        }
+        if (op !== 'answer') return updateInbox(op, data, gh.dir, history);
+        check(!busy && !active() && status().mode === 'idle', 'Run in progress');
+        busy = true;
+        try {
+          await answerQuestion(gh, inventory, data);
+        } finally {
+          inventory.invalidate();
+          busy = false;
+        }
+        return;
+      }
       if (['stop', 'pause', 'continue', 'after'].includes(op)) {
         check(op === 'stop' || data.id, 'Missing run identifier');
-        requestControl(op, data.id);
+        if (privateView) {
+          const { mode } = status();
+          check(mode !== 'unavailable', 'Inspect the saved run');
+          if (mode === 'legacy') check(op === 'stop' && !data.id, 'Only Stop is available for this worker');
+        }
+        sendCommand(op, data.id);
         return;
       }
       if (op === 'refresh') {
@@ -435,7 +548,12 @@ export function localDashboard() {
           launch(args);
           return;
         }
-        return { issues: view(await editQueue(gh, inventory, op, data)) };
+        const unlock = gh.local ? claimWriter(gh.dir) : () => {};
+        try {
+          return { issues: view(await editQueue(gh, inventory, op, data)) };
+        } finally {
+          unlock();
+        }
       } finally {
         busy = false;
       }
@@ -478,16 +596,21 @@ export function serverFor(adapter, listenPort = port) {
             owner,
             name,
             mode: settings.delivery,
+            localIssues: String(!!settings.localIssues),
             merge: String(!local && settings.merge),
             slack: !local && settings.slack ? '#' + settings.slack.name : 'Disabled',
-            policy: local
-              ? 'Local only. Work stays on a local branch for review.'
-              : settings.merge
-                ? 'Requires Astra approval and passing checks.'
-                : 'Draft PRs only. Merging disabled by profile.',
-            queue: local
-              ? 'The queue is private to this checkout. GitHub is read-only.'
-              : 'Queue adds automation:ready on GitHub.',
+            policy: settings.selfDevelopment
+              ? 'Local self-development. Every revision requires human review before installation.'
+              : local
+                ? 'Local only. Work stays on a local branch for review.'
+                : settings.merge
+                  ? 'Requires Astra approval and passing checks.'
+                  : 'Draft PRs only. Merging disabled by profile.',
+            queue: settings.localIssues
+              ? 'This profile reads local issue files only.'
+              : local
+                ? 'The queue is private to this checkout. GitHub is read-only.'
+                : 'Queue adds automation:ready on GitHub.',
           };
           return send(
             200,
@@ -503,7 +626,7 @@ export function serverFor(adapter, listenPort = port) {
         return send(200, { ...(await adapter.status()), manualOrder: true });
       if (
         req.method === 'POST' &&
-        /^\/api\/(start|stop|pause|after|continue|resume|resume-issue|queue|remove|refresh)$/.test(req.url) &&
+        /^\/api\/(start|stop|pause|after|continue|resume|resume-issue|queue|remove|refresh|history|read|alerts|answer)$/.test(req.url) &&
         req.headers.origin === 'http://' + host &&
         req.headers['content-type'] === 'application/json'
       ) {
@@ -517,6 +640,8 @@ export function serverFor(adapter, listenPort = port) {
       }
       send(404, { error: 'Not found' });
     } catch (error) {
+      if (localInbox || ['/api/history', '/api/read', '/api/alerts', '/api/answer'].includes(req.url))
+        return send(400, { error: 'Could not confirm this change. Refresh and check the queue, scope and plain text.' });
       const msg = error.message;
       send(400, {
         error: /^(node|gh|git|codex|\/)/.test(msg)

@@ -1,6 +1,6 @@
-import { join, isAbsolute } from 'node:path';
+import { dirname, join, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { run, ghBin } from './process.mjs';
 
@@ -25,13 +25,55 @@ export function location(profile) {
   assert(/^[a-z0-9][a-z0-9_-]{0,49}$/.test(profile), 'Invalid profile name');
   return join(directory, profile + '.json');
 }
+export const selfChecks = Object.freeze(['test', 'test:ui']);
+
+function validateSelf(p) {
+  assert(
+    p.selfDevelopment === true &&
+      p.delivery === 'local' &&
+      p.merge === false &&
+      !p.publicDelivery &&
+      !p.slack &&
+      !p.project &&
+      !p.postgres &&
+      Array.isArray(p.checks) &&
+      JSON.stringify(p.checks) === JSON.stringify(selfChecks),
+    'Self-development requires local-only delivery, test and test:ui, with integrations disabled',
+  );
+}
+
+// Only the offline bootstrap provisions targets in the private profile directory.
+// A linked worktree would still share refs and configuration with the running tool.
+export function checkSelfCheckout(profile, p) {
+  if (!p.selfDevelopment) {
+    assert(!resolve(p.checkout).startsWith(directory + '/'), 'Reserved self-development checkout');
+    return;
+  }
+  validateSelf(p);
+  const root = join(directory, profile, 'checkout');
+  assert(
+    p.checkout === root &&
+      realpathSync(root) === root &&
+      !existsSync(join(root, '.git', 'commondir')) &&
+      !existsSync(join(root, '.git', 'objects', 'info', 'alternates')) &&
+      realpathSync(join(root, '.git')) === join(root, '.git') &&
+      realpathSync(join(root, '.git', 'objects')) === join(root, '.git', 'objects'),
+    'Expected the independent self-development clone',
+  );
+}
 export function validate(p) {
   repository(p.repo);
+  if (p.selfDevelopment !== undefined) validateSelf(p);
   assert(
     typeof p.private === 'boolean' && (p.private || p.delivery === 'local' || p.publicDelivery === true),
     'Explicit public delivery required',
   );
-  assert(login.test(p.account) && /^R_[a-zA-Z0-9_-]+$/.test(p.node), 'Invalid GitHub identity');
+  if (p.localIssues !== undefined)
+    assert(
+      p.localIssues === true && p.selfDevelopment && p.private && !p.account && !p.node,
+      'Local issues require an independent self-development profile without GitHub credentials',
+    );
+  else assert(login.test(p.account) && /^R_[a-zA-Z0-9_-]+$/.test(p.node), 'Invalid GitHub identity');
   assert(typeof p.checkout === 'string' && isAbsolute(p.checkout), 'Use an absolute checkout');
   assert(Number.isInteger(p.port) && p.port > 1023 && p.port < 65536, 'Invalid port');
   assert(
@@ -108,6 +150,16 @@ export async function setup(args) {
   const path = location(profile);
   assert(checkout, 'Provide --checkout /path/to/checkout');
   const root = realpathSync(checkout);
+  const delivery = args.direct ? 'direct' : 'local';
+  const merge = args['allow-merge'] ?? false;
+  checkSelfCheckout(profile, {
+    ...args,
+    checkout: root,
+    delivery,
+    merge,
+    publicDelivery: !!args.public,
+    checks: args.checks?.split(','),
+  });
   await checkOrigin(root, repo);
   const gh = async (path) => JSON.parse(await run(ghBin, ['api', '--hostname', 'github.com', path]));
   const [user, r] = await Promise.all([gh('user'), gh('repos/' + repo)]);
@@ -135,9 +187,10 @@ export async function setup(args) {
     port: Number(args.port ?? 47832),
     checks,
     postgres: args.postgres || checks.includes('migrate'),
-    merge: args['allow-merge'] ?? false,
+    merge,
     strict: args.strict ?? false,
-    delivery: args.direct ? 'direct' : 'local',
+    delivery,
+    ...(args.selfDevelopment && { selfDevelopment: true }),
     sol: args.sol,
     astra: args.astra,
   });
@@ -154,11 +207,14 @@ export async function setup(args) {
   );
 }
 export function statePath(p) {
+  if (p.localIssues) return join(dirname(p.checkout), 'state');
   const key = createHash('sha256')
     .update([p.node, p.repo, p.account, p.checkout, p.delivery].join('\n'))
     .digest('hex');
   return join(homedir(), '.automated-development', key);
 }
 export function loadProfile(name) {
-  return validate(JSON.parse(readFileSync(location(name), 'utf8')));
+  const p = validate(JSON.parse(readFileSync(location(name), 'utf8')));
+  checkSelfCheckout(name, p);
+  return p;
 }

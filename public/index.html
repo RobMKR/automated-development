@@ -11,6 +11,7 @@
   <body
     data-binding="{{binding}}"
     data-repo="{{repo}}"
+    data-local-issues="{{localIssues}}"
     data-mode="{{mode}}"
     data-merge="{{merge}}"
     data-slack="{{slack}}"
@@ -164,6 +165,9 @@
             <button id="attention" aria-pressed="false">
               Needs input <span id="attentionCount">0</span>
             </button>
+            <button id="inbox" aria-pressed="false" hidden>
+              Inbox <span id="unread" aria-label="Unread messages">0</span>
+            </button>
             <button id="add"><i data-icon="plus"></i> Add issue</button>
           </nav>
           <div id="saving" role="status" hidden></div>
@@ -172,6 +176,32 @@
             <button id="autoOrder" type="button" hidden>Restore auto sort</button>
           </div>
           <span id="orderNotice" role="status" class="visually-hidden"></span>
+          <div id="mail" hidden>
+            <div class="mailbar">
+              <input type="search" id="mailSearch" placeholder="Search issues and messages"
+                aria-label="Search issues and messages" maxlength="120" />
+              <button id="threads" aria-pressed="true">Issues</button>
+              <button id="batches" aria-pressed="false">Runs</button>
+              <label><input type="checkbox" id="alerts" /> macOS alerts</label>
+            </div>
+            <p id="mailStatus" role="status"></p>
+            <button id="moreHistory" hidden>Load earlier history</button>
+            <div id="threadsList"></div>
+            <section id="conversation" hidden>
+              <button id="backMail">Back to issues</button>
+              <h3 id="threadTitle" tabindex="-1"></h3>
+              <div id="messages"></div>
+              <button id="older">Earlier messages</button>
+              <form id="reply" hidden>
+                <label for="answer" id="question"></label>
+                <textarea id="answer" required maxlength="480" rows="3"
+                  aria-describedby="privateHint"></textarea>
+                <small id="privateHint">Private plain text only. Omit credentials, paths and logs.
+                  Requeues for fresh triage. Start the run separately.</small>
+                <button id="submitReply">Answer and requeue</button>
+              </form>
+            </section>
+          </div>
           <div id="items"></div>
         </section>
         <aside>

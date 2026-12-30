@@ -58,6 +58,11 @@ const stages = {
   merge: [4, 'Verifying and merging', 'git'],
 };
 const repo = 'https://github.com/' + document.body.dataset.repo + '/';
+const localIssues = document.body.dataset.localIssues === 'true';
+if (localIssues) {
+  document.querySelector('a.repo').removeAttribute('href');
+  $('reserve').min = '30';
+}
 const storageKey = (key) => document.body.dataset.repo + ':' + document.body.dataset.mode + ':' + key;
 let data = {},
   tab = 'queue',
@@ -80,7 +85,7 @@ function el(tag, text, cls) {
 }
 function link(label, url) {
   const a = el('a', label);
-  if (url.startsWith(repo)) {
+  if (!localIssues && url.startsWith(repo)) {
     a.href = url;
     a.target = '_blank';
     a.rel = 'noreferrer';
@@ -161,15 +166,22 @@ async function action(path, body = {}) {
   if (edits.size && path !== 'stop') return;
   revision++;
   busy = true;
+  if (path === 'alerts') pendingAlerts = body.enabled;
   alertUser('');
   controls();
   list();
   try {
     await api(path, body);
+    if (path === 'alerts' && data.inbox) data.inbox.alerts = body.enabled;
+    if (path === 'answer') {
+      replyDrafts.delete(body.question);
+      if ($('reply').dataset.key === body.question) $('answer').value = '';
+    }
     if (path === 'start' || path === 'resume' || path === 'resume-issue') switchTab('log');
   } catch (err) {
     alertUser(err.message);
   } finally {
+    pendingAlerts = undefined;
     busy = false;
     controls();
     list();
@@ -197,7 +209,7 @@ function runControls() {
   };
   for (const [id, visible] of Object.entries(show)) {
     $(id).hidden = !visible;
-    $(id).disabled = !connected || busy || mode === 'stopping';
+    $(id).disabled = !connected || busy || mode === 'stopping' || mode === 'unavailable';
   }
   const issue = c?.number ? ' #' + c.number : '';
   const notice =
@@ -205,6 +217,7 @@ function runControls() {
       pausing: 'Pause requested. The current stage will finish before the worker saves and exits.',
       draining: 'Stopping after this issue. Review and merge settings still apply. No next issue will start.',
       stopping: 'Stopping now. Waiting for local processes to exit.',
+      unavailable: 'Inspect the saved run before using run controls.',
       legacy:
         'This worker or dashboard predates checkpoints. Restart the dashboard after this batch to use the new controls.',
       paused: 'Paused at a checkpoint.',
@@ -283,7 +296,7 @@ function controls() {
     ]
       .filter(Boolean)
       .join(' · ');
-  $('start').disabled = !!hint || canResume();
+  $('start').disabled = !!hint || canResume() || data.control?.mode === 'unavailable';
 }
 function setForm(values) {
   for (const [key, id] of Object.entries(keys))
@@ -399,8 +412,11 @@ function tick() {
   $('maxtime').textContent = (live ? 'Limit ' : r ? 'Last run · limit ' : 'Limit ') + duration(cap);
   $('attempts').textContent = attempted + ' / ' + max;
   $('maxattempts').textContent = r
-    ? r.items.filter((i) => i.status === (document.body.dataset.mode === 'local' ? 'reviewed' : 'merged'))
-        .length +
+    ? r.items.filter((i) =>
+        document.body.dataset.mode === 'local'
+          ? ['reviewed', 'human-review'].includes(i.status)
+          : i.status === 'merged',
+      ).length +
       (document.body.dataset.mode === 'local' ? ' reviewed · ' : ' merged · ') +
       r.items.filter((i) => i.status === 'blocked').length +
       ' blocked'
@@ -542,7 +558,11 @@ function render() {
         ? verifying
           ? 'Checking the original draft, handoffs and worktree.'
           : 'Checking the queue and run limits.'
-        : r?.stop || 'Add a GitHub issue to start the workflow.';
+        : r?.stop ||
+          (localIssues
+            ? 'Add a local issue to start the workflow.'
+            : 'Add a GitHub issue to start the workflow.');
+    const local = document.body.dataset.mode === 'local';
     for (const [i, li] of [...$('stages').children].entries()) {
       li.className = step === i ? 'current' : step > i ? 'done' : '';
       if (i === 2 && step > i && checks?.result?.endsWith('failed')) {
@@ -558,7 +578,7 @@ function render() {
             : 'Local'
           : i === 1 && current?.stage === 'update'
             ? 'Git'
-            : ['Astra', 'Sol', '', 'Astra', 'GitHub'][i];
+            : ['Astra', 'Sol', '', 'Astra', local ? 'Local' : 'GitHub'][i];
       li.querySelector('b').textContent =
         li.className === 'failed'
           ? 'Failed'
@@ -566,7 +586,7 @@ function render() {
             ? 'Fix'
             : i === 1 && ['update', 'recheck'].includes(current?.stage)
               ? 'Update'
-              : ['Scope', 'Build', 'Checks', 'Review', 'Merge'][i];
+              : ['Scope', 'Build', 'Checks', 'Review', local ? 'Handoff' : 'Merge'][i];
     }
   }
   $('progress').textContent =
@@ -633,6 +653,7 @@ const labels = {
   review: 'Review',
   draft: 'Draft',
   reviewed: 'Reviewed locally',
+  'human-review': 'Human review required',
   paused: 'Paused',
   stopped: 'Stopped',
   blocked: 'Blocked',
@@ -646,7 +667,7 @@ function issueRow(i, control, attention = false) {
   title.prepend(el('span', '#' + i.number + ' ', 'number'));
   body.append(title);
   if (attention && item?.reason) {
-    const question =
+    const question = data.inbox ? item.reason :
       item.reason
         .split('\n')
         .find((l) => l.includes('?'))
@@ -882,10 +903,191 @@ function resumeButton(issue) {
   return b;
 }
 
+let thread, batches = false, offset = 0, mailKey, selectedQuestion;
+const mailDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+function openThread(number) {
+  thread = number;
+  selectedQuestion = undefined;
+  offset = 0;
+  renderInbox(false);
+  $(number ? 'threadTitle' : 'mailSearch').focus();
+}
+// A partial page cannot tell us that an older question has been answered.
+// Keep drafts in this tab only and restore them only for the verified key.
+const replyDrafts = new Map();
+$('answer').oninput = () => {
+  const { key } = $('reply').dataset;
+  if (!key) return;
+  const text = $('answer').value;
+  for (const [prior, draft] of replyDrafts)
+    if (draft.number === thread && prior !== key) replyDrafts.delete(prior);
+  if (text) replyDrafts.set(key, { text, number: thread });
+  else replyDrafts.delete(key);
+};
+let extraHistory = 0;
+$('moreHistory').onclick = () => {
+  extraHistory++;
+  $('moreHistory').disabled = true;
+  load();
+};
+let pendingAlerts;
+function replaceMailRows(container, rows) {
+  const focused = container.contains(document.activeElement) && document.activeElement.dataset.mailKey;
+  container.replaceChildren(...rows);
+  if (focused) {
+    const target = Array.from(container.querySelectorAll('[data-mail-key]'))
+      .find((node) => node.dataset.mailKey === focused);
+    if (target && !target.disabled) target.focus();
+  }
+}
+const inboxQuery = () => $('mailSearch').value.toLowerCase().trim();
+function matchesInbox(m, query) {
+  return [m.number && '#' + m.number, m.title, m.text].join(' ').toLowerCase().includes(query);
+}
+function renderInbox(keepPosition = true) {
+  const box = data.inbox;
+  $('inbox').hidden = !box;
+  $('items').hidden = tab === 'inbox' && !!box;
+  $('mail').hidden = !$('items').hidden;
+  if (!box) return;
+  const unread = box.unread ?? box.messages.filter((m) => m.unread).length;
+  $('unread').textContent = unread;
+  $('inbox').setAttribute('aria-label', 'Inbox · ' + unread + ' unread');
+  if (tab !== 'inbox') return;
+  $('moreHistory').hidden = !box.more;
+  $('moreHistory').disabled = !connected || busy || !!edits.size;
+  $('alerts').checked = pendingAlerts ?? box.alerts;
+  $('alerts').disabled = !connected || busy || !!edits.size;
+  $('threads').setAttribute('aria-pressed', String(!batches));
+  $('batches').setAttribute('aria-pressed', String(batches));
+  const query = inboxQuery();
+  const active = box.messages.filter((m) => m.action);
+  const writable = connected && !busy && !edits.size;
+  const idle = writable && !data.live && data.control?.mode === 'idle';
+  // A pagination cursor can change on a heartbeat without changing any row.
+  const key = JSON.stringify([box.messages, unread, box.pending, thread, batches, query, offset, connected, writable, idle]);
+  if (mailKey === key) return;
+  mailKey = key;
+  $('mailStatus').textContent = unread + ' unread · ' + (box.pending ?? active.length) + ' need input' +
+    (connected ? '' : ' · Offline');
+  $('threadsList').hidden = !!thread || batches;
+  $('conversation').hidden = !$('threadsList').hidden;
+  const matches = (m) => matchesInbox(m, query);
+  const groups = new Map();
+  for (const m of box.messages) {
+    if (!m.number) continue;
+    if (!groups.has(m.number)) groups.set(m.number, []);
+    groups.get(m.number).push(m);
+  }
+  const caption = (m) => '#' + m.number + ' · ' + m.title;
+  if (!batches && !thread) {
+    const rows = [];
+    for (const [n, group] of groups) {
+      if (!group.some(matches)) continue;
+      const count = group.filter((m) => m.unread).length;
+      const row = button(caption(group[0]), () => openThread(n));
+      row.dataset.mailKey = 'issue-' + n;
+      row.append(el('small', mailDate.format(new Date(group[0].time)) +
+        (count ? ' · ' + count + ' unread' : '') + (group.some((m) => m.action) ? ' · Needs input' : '')));
+      rows.push(row);
+    }
+    replaceMailRows($('threadsList'), rows.length ? rows : [el('p', 'No matching issues')]);
+    return;
+  }
+  const history = batches
+    ? box.messages.filter((m) => !m.number && matches(m))
+    : (groups.get(thread) || []).filter(matches);
+  $('backMail').hidden = batches;
+  $('threadTitle').textContent = batches ? 'Run summaries' : history.length ? caption(history[0]) : 'Issue unavailable';
+  const openQuestion = keepPosition && selectedQuestion?.key;
+  const focusedId = keepPosition && document.activeElement?.dataset.messageId;
+  if (focusedId || openQuestion) {
+    const index = history.findIndex((m) => focusedId ? m.id === focusedId : m.question === openQuestion);
+    if (index >= 0 && (index < offset || index >= offset + 20)) {
+      offset = Math.floor(index / 20) * 20;
+      mailKey = undefined;
+    }
+  }
+  const displayed = history.slice(offset, offset + 20);
+  const rows = displayed.map((m) => {
+    const row = el('article');
+    const time = el('time', mailDate.format(new Date(m.time)));
+    time.dateTime = m.time;
+    row.append(time);
+    if (m.action) row.append(el('strong', 'Needs input'));
+    row.append(el('p', m.text));
+    if (m.unread) {
+      const read = button('Mark read', () => action('read', { ids: [m.id] }));
+      read.dataset.mailKey = 'read-' + m.id;
+      read.dataset.messageId = m.id;
+      read.disabled = !writable;
+      row.append(read);
+    }
+    return row;
+  });
+  const ids = displayed.filter((m) => m.unread).map((m) => m.id);
+  if (ids.length) {
+    const read = button('Mark displayed read', () => action('read', { ids }));
+    read.dataset.mailKey = 'page-' + ids.join('-');
+    read.disabled = !writable;
+    rows.unshift(read);
+  }
+  if (offset) {
+    const newest = button('Newest', () => openThread(thread));
+    newest.dataset.mailKey = 'newest';
+    rows.unshift(newest);
+  }
+  replaceMailRows($('messages'), rows.length ? rows : [el('p', 'No matching messages')]);
+  $('older').hidden = offset + displayed.length >= history.length;
+  const question = displayed.find((m) => m.question) ||
+    (openQuestion && history.find((m) => m.question === openQuestion));
+  // Keep the selection through partial refreshes only. A saved reply on a
+  // different page must not override explicit navigation through the thread.
+  if (question) selectedQuestion = { key: question.question, messageId: question.id };
+  else if (!keepPosition || !box.more || box.messages.some((m) => m.id === selectedQuestion?.messageId))
+    selectedQuestion = undefined;
+  $('reply').hidden = !question;
+  if ($('reply').dataset.key !== question?.question) {
+    const saved = replyDrafts.get(question?.question);
+    $('answer').value = saved && saved.number === thread ? saved.text : '';
+  }
+  $('reply').dataset.key = question?.question || '';
+  $('reply').dataset.messageId = question?.id || '';
+  $('question').textContent = question?.text || '';
+  $('submitReply').disabled = !idle;
+  $('answer').disabled = !idle;
+}
+$('mailSearch').oninput = () => openThread();
+$('backMail').onclick = () => openThread();
+$('threads').onclick = () => {
+  batches = false;
+  openThread();
+};
+$('batches').onclick = () => {
+  batches = true;
+  openThread();
+};
+$('older').onclick = () => {
+  offset += 20;
+  renderInbox(false);
+  $('threadTitle').focus();
+};
+$('alerts').onchange = () => action('alerts', { enabled: $('alerts').checked });
+$('reply').onsubmit = (event) => {
+  event.preventDefault();
+  if ($('submitReply').disabled) return;
+  const answer = $('answer').value.trim();
+  if (!answer) return alertUser('Enter a short answer in plain text.');
+  action('answer', { number: thread, question: $('reply').dataset.key, answer });
+};
+
 function list() {
+  renderInbox();
   const { live, report: r } = data,
     issues = displayIssues();
   $('queueOrder').hidden = tab !== 'queue';
+  if (tab === 'inbox' && data.inbox) return;
   const manual = activeOrder().includes(':');
   const editable = tab === 'queue' && connected && !live && !busy && !edits.size && !!issues;
   const { sorted, ids, limits, cycle } = queueLayout(issues || [], activeOrder(), activeItem()?.number);
@@ -1135,20 +1337,59 @@ $('resetFilters').onclick = () => {
 };
 $('labelFilter').onchange = $('eligible').onchange = choices;
 function switchTab(name) {
+  if (name !== 'inbox') extraHistory = 0;
   tab = name;
-  for (const t of ['queue', 'log', 'attention']) $(t).setAttribute('aria-pressed', String(t === tab));
+  for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).setAttribute('aria-pressed', String(t === tab));
   list();
+  if (name === 'inbox' && data.inbox?.more && selectedQuestion &&
+      missingInboxSelection(data.inbox.messages)) load();
 }
+function missingInboxSelection(messages) {
+  const { messageId, mailKey } = document.activeElement.dataset;
+  const questionId = !$('conversation').hidden && selectedQuestion?.messageId;
+  const query = inboxQuery();
+  return (messageId && !messages.some((m) => m.id === messageId)) ||
+    (questionId && !messages.some((m) => m.id === questionId)) ||
+    (mailKey?.startsWith('issue-') && !messages.some((m) => 'issue-' + m.number === mailKey && matchesInbox(m, query)));
+}
+
 export async function load() {
   if (busy || edits.size) return;
   const id = ++revision;
   clearTimeout(timer);
   try {
     const snapshot = await api('status');
+    // Keep previously opened pages while their server snapshot is current.
+    // Rebuild by cursor after a new arrival, queue change or read receipt.
+    if (tab === 'inbox' && snapshot.inbox) {
+      const box = snapshot.inbox;
+      const same = box.version && box.version === data.inbox?.version;
+      const opened = same ? Math.floor((data.inbox.messages.length - 1) / 200) : 0;
+      if (opened > 0) {
+        box.messages = data.inbox.messages.slice();
+        box.more = data.inbox.more;
+      }
+      // New arrivals can push a focused entry or open question past the
+      // last loaded cursor. Keep it in the same snapshot before rendering.
+      let pages = opened;
+      while (box.more && (pages < extraHistory || missingInboxSelection(box.messages))) {
+        if (id !== revision) return;
+        const { inbox } = await api('history', { before: box.more, version: box.version });
+        if (id !== revision || tab !== 'inbox' || inbox.version !== box.version) return;
+        box.messages.push(...inbox.messages);
+        box.more = inbox.more;
+        pages++;
+      }
+      extraHistory = pages;
+    }
     if (id !== revision) return;
     const refreshPicker =
       $('picker').open &&
       JSON.stringify([data.issues, data.labels]) !== JSON.stringify([snapshot.issues, snapshot.labels]);
+    if (snapshot.inbox && !snapshot.inbox.more && replyDrafts.size) {
+      const pending = new Set(snapshot.inbox.messages.map((m) => m.question));
+      for (const key of replyDrafts.keys()) if (!pending.has(key)) replyDrafts.delete(key);
+    }
     data = snapshot;
     snapshotAt = Date.now();
     $('offline').hidden = true;
@@ -1207,7 +1448,7 @@ $('add').onclick = () => {
 };
 $('close').onclick = () => $('picker').close();
 $('search').oninput = choices;
-for (const t of ['queue', 'log', 'attention']) $(t).onclick = () => switchTab(t);
+for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).onclick = () => switchTab(t);
 try {
   setForm(JSON.parse(localStorage.getItem(storageKey('run')) || '{}'));
 } catch {}

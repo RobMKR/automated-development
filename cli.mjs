@@ -4,6 +4,19 @@ import { join } from 'node:path';
 import { setup, checkOrigin, location } from './profile.mjs';
 const [command, ...argv] = process.argv.slice(2);
 async function main() {
+  if (command === 'bootstrap-self') {
+    const { values } = parseArgs({
+      args: argv,
+      options: {
+        profile: { type: 'string' },
+        port: { type: 'string' },
+        bind: { type: 'boolean' },
+        local: { type: 'boolean' },
+      },
+    });
+    const { bootstrapSelf } = await import('./bootstrap-self.mjs');
+    return bootstrapSelf(values);
+  }
   if (command === 'setup') {
     const string = ['repo', 'profile', 'checkout', 'port', 'checks', 'sol', 'astra'];
     const bool = ['strict', 'postgres', 'allow-merge', 'direct', 'public'];
@@ -32,15 +45,17 @@ async function main() {
     process.env.AUTOMATION_BINDING = fingerprint;
     console.log(settings.repo, '·', settings.delivery, '·', settings.checkout, '· state', stateDir);
     if (command === 'verify') {
-      const { Github } = await import('./github.mjs');
+      const { client } = await import('./local-queue.mjs');
       const { Workspace } = await import('./workspace.mjs');
-      const gh = new Github();
+      const gh = client();
       await gh.preflight();
       const workspace = new Workspace(settings.checkout);
       await workspace.preflight();
-      const head = await workspace.git(settings.checkout, 'rev-parse', 'origin/main');
-      const remote = await workspace.git(settings.checkout, 'ls-remote', 'origin', 'refs/heads/main');
-      if (!remote.startsWith(head)) throw Error('Fetch origin/main before checking the current target');
+      const head = await workspace.baseRevision();
+      if (!settings.localIssues) {
+        const remote = await workspace.git(settings.checkout, 'ls-remote', 'origin', 'refs/heads/main');
+        if (!remote.startsWith(head)) throw Error('Fetch origin/main before checking the current target');
+      }
       const scripts = JSON.parse(
         await workspace.git(settings.checkout, 'show', head + ':package.json'),
       ).scripts;

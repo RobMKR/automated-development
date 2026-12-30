@@ -1,3 +1,5 @@
+import { identified, newLocalRun } from './message-ids.mjs';
+import { architectureReview, localInbox, localSave } from './inbox.mjs';
 import { client } from './local-queue.mjs';
 import { settings, fingerprint } from './settings.mjs';
 import { spawn } from 'node:child_process';
@@ -9,12 +11,14 @@ import { usageClient, readPower, selectModels, monitor } from './budget-monitor.
 import { Github, check, web } from './github.mjs';
 import { Workspace } from './workspace.mjs';
 import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
-import { processIssue } from './workflow.mjs';
+import { claimDigest, processIssue } from './workflow.mjs';
 import { recordActivity, worker } from './worker.mjs';
 import { names, prefix, eligibility, select } from './issue-selector.mjs';
 import { controlStatus, gate, protocol, resumeReport, unfinished } from './run-controls.mjs';
 import {
   acquire,
+  claimWriter,
+  home,
   commands,
   lastRun,
   requestControl,
@@ -49,7 +53,7 @@ async function queue(gh, n) {
   const why = eligibility(issue, new Map(issues.map((i) => [i.number, i])));
   check(!why, why);
   await gh.setState(n, 'ready', states.length ? 'needs-input' : null);
-  info('Queued ' + web + '/issues/' + n);
+  info('Queued ' + (gh.localIssues ? 'local issue #' + n : web + '/issues/' + n));
 }
 
 export async function work(
@@ -62,6 +66,9 @@ export async function work(
   save,
   { processTask = processIssue, read = commands.read } = {},
 ) {
+  // Recovery can land just after the final blocked checkpoint was saved.
+  if (gh.localIssues && !unfinished(report) && report.items.some((item) => item.reviewGuard?.decision))
+    return architectureReview;
   const models = selectModels(await usage.models());
   report.models = models;
   const budget = monitor(usage, config, control, report, save);
@@ -108,6 +115,8 @@ export async function work(
       if (pending) {
         item = pending;
         issue = await gh.issue(item.number);
+        if (item.stage === 'claim' && !item.checkpoint?.scope)
+          check(item.claim === claimDigest(issue), 'Missing or changed claim. Inspect the saved run.');
         item.status = 'running';
         delete item.reason;
         item.activity = null;
@@ -125,10 +134,17 @@ export async function work(
           issue = await gh.issue(item.number);
           if (boundary(true)) return 'Stopped after issue';
           recovering = true;
-        } else item = { number: issue.number, title: issue.title, status: 'running', stage: 'claim' };
+        } else
+          item = {
+            number: issue.number,
+            title: issue.title,
+            status: 'running',
+            stage: 'claim',
+            claim: claimDigest(issue),
+          };
         report.items.push(item);
       }
-      save();
+      save([], { restoring: recovering });
       // The durable checkpoint now owns recovery, even if the process exits before Sol starts.
       if (item.stage === 'claim' && item.checkpoint?.prior?.rebased) consumePin(item.number, item.head);
       let verified = !recovering;
@@ -138,6 +154,8 @@ export async function work(
           gh,
           workspace,
           worker: invoke,
+          earlier: gh.localIssues ? report.items.slice(0, -1) : undefined,
+          suspend: (error) => control.abort(error),
           refresh,
           save,
           boundary,
@@ -178,11 +196,90 @@ export async function work(
       }
       report.recoveryInProgress = false;
       save();
+      if (gh.localIssues && item.reviewGuard?.decision) return architectureReview;
       if (boundary(true)) return 'Stopped after issue';
     }
     return 'Issue limit reached';
   } finally {
     budget.close();
+  }
+}
+
+export function reportSaver(report, checkpoint, onStage) {
+  const stable = identified(report);
+  const stage = (item) => item && '#' + item.number + ' ' + item.stage + ' ' + item.status;
+  let last = stage(report?.items.at(-1));
+  return function save(files = [], {
+    completedChecks = false, restored = false, restoring = false, beginExecution = false,
+  } = {}) {
+    const item = report.items.at(-1);
+    if (stable && item) item.attemptId ??= crypto.randomUUID();
+    // Record the outcome as soon as checks complete. A main update clears
+    // the verification evidence before saving the next stage.
+    const prior = report.events?.at(-1);
+    if (completedChecks && item?.ci && prior?.stage === 'local' && prior.status === 'running' &&
+        prior.number === item.number && item.ci.head === item.head) {
+      if (stable) {
+        check(prior.attemptId === item.attemptId && prior.head === item.head, 'Check result has a different owner');
+        prior.resultId ??= crypto.randomUUID();
+      }
+      prior.result =
+        item.ci.state === 'passed'
+          ? 'Local checks passed'
+          : item.ci.failed === 'check:docs'
+            ? 'Issue documentation failed'
+            : item.ci.failed === 'test:ui'
+              ? 'Playwright failed'
+              : 'Project checks failed';
+    }
+    const message = stage(item);
+    // Inserting the stopped draft restores its baseline. Work reports the
+    // transition to running after the first durable checkpoint.
+    if (restored || (stable && restoring)) last = message;
+    // Re-entering an execution is a retry even when its stage and clock
+    // match. Heartbeats and repeated saves only enrich the original event.
+    const retry = stable && item && (prior?.attemptId !== item.attemptId ||
+      (beginExecution && (prior.status !== 'running' || prior.executing || prior.head !== item.head)));
+    let event;
+    if (message && (last !== message || retry)) {
+      last = message;
+      event = {
+        ...(stable && { attemptId: item.attemptId, messageId: crypto.randomUUID(), head: item.head }),
+        time: new Date().toISOString(),
+        number: item.number,
+        stage: item.stage,
+        status: item.status,
+        round: item.round,
+        reviewRound: item.reviewRound,
+        testFix: item.testFix,
+      };
+      (report.events ??= []).push(event);
+      if (!stable) onStage(message, event, item);
+    }
+    if (stable && beginExecution) report.events.at(-1).executing = true;
+    if (!stable || (!report.finished && report.events?.at(-1)?.status === item?.status))
+      recordActivity(report.events?.at(-1), item, files);
+    if (stable) {
+      checkpoint(event);
+      if (event) onStage(message, event, item);
+    } else checkpoint();
+  };
+}
+
+export async function restoreReview({ gh, workspace, config, signal, report, save, read }) {
+  const item = await prepareReview(gh, workspace, config.resumeIssue, config.resumeHead, read);
+  signal.throwIfAborted();
+  report.items.push(item);
+  save([], { restored: true });
+}
+
+export function checkLaunch(mode, prior, selfDevelopment = settings.selfDevelopment) {
+  check(!selfDevelopment || mode !== 'recover', 'Self-development requires explicit Resume');
+  if (prior && !prior.finished) {
+    check(prior.protocol === protocol, 'Incompatible checkpoint. Inspect the saved run.');
+    check(prior.binding === fingerprint, 'Restore the saved profile before resuming');
+    identified(prior);
+    check(mode === 'resume' || mode === 'recover', 'Resume the saved run first');
   }
 }
 
@@ -207,20 +304,18 @@ async function main(config) {
   try {
     if (live) {
       const prior = lastRun();
-      check(
-        !prior || prior.finished || prior.binding === fingerprint,
-        'Restore the saved profile before resuming',
-      );
+      checkLaunch(config.mode, prior);
       const state = controlStatus(prior, false, commands.read);
       if (state.mode !== 'idle') {
-        check(!config.resumeIssue, 'Resume the saved run first');
         report = resumeReport(prior, state, config.mode === 'recover');
+        delete report.failedRun;
         config = report.config;
         if (state.after) commands.write(report.session, 'after');
       } else {
         check(config.mode === 'run' || config.mode === 'resume-issue', 'No interrupted run');
         report = {
           binding: fingerprint,
+          ...(localInbox && newLocalRun()),
           protocol,
           session: crypto.randomUUID(),
           started: new Date().toISOString(),
@@ -235,39 +330,11 @@ async function main(config) {
     release();
     throw e;
   }
-  const prior = report?.items.at(-1);
-  let last = prior ? '#' + prior.number + ' ' + prior.stage + ' ' + prior.status : '';
-  function save(files = []) {
-    const s = report.items.map((i) => '#' + i.number + ' ' + i.stage + ' ' + i.status).at(-1);
-    if (s && last !== s) {
-      last = s;
-      info(s);
-      const i = report.items.at(-1);
-      const prior = report.events?.at(-1);
-      if (prior?.stage === 'local' && prior.number === i.number && i.ci && i.ci.head === i.head) {
-        prior.result =
-          i.ci.state === 'passed'
-            ? 'Local checks passed'
-            : i.ci.failed === 'check:docs'
-              ? 'Issue documentation failed'
-              : i.ci.failed === 'test:ui'
-                ? 'Playwright failed'
-                : 'Project checks failed';
-      }
-      (report.events ??= []).push({
-        time: new Date().toISOString(),
-        number: i.number,
-        stage: i.stage,
-        status: i.status,
-        round: i.round,
-        reviewRound: i.reviewRound,
-        testFix: i.testFix,
-      });
-      threads?.enqueue(report.events.at(-1), i);
-    }
-    recordActivity(report.events?.at(-1), report.items.at(-1), files);
-    persist(report);
-  }
+  const checkpoint = live && localInbox ? localSave(report, persist) : () => persist(report);
+  const save = live && reportSaver(report, checkpoint, (message, event, item) => {
+    info(message);
+    threads?.enqueue(event, item);
+  });
   const halt = () => {
     if (report?.session) commands.write(report.session, 'stop');
     control.abort(Error('Stop requested'));
@@ -305,8 +372,15 @@ async function main(config) {
       await gh.init();
       return info('Automation labels verified');
     }
-    if (config.mode !== 'doctor') await gh.requireLabels();
-    if (config.mode === 'queue') return await queue(gh, config.queue);
+    if (config.mode !== 'doctor' || !gh.local) await gh.requireLabels();
+    if (config.mode === 'queue') {
+      const unlock = gh.local ? claimWriter(home) : () => {};
+      try {
+        return await queue(gh, config.queue);
+      } finally {
+        unlock();
+      }
+    }
     if (config.mode === 'plan') {
       const plan = select(withRebases(await gh.issues()), new Set(), config.order);
       return console.log({
@@ -321,11 +395,7 @@ async function main(config) {
     }
     if (config.resumeIssue && !report.items.length) {
       info('Verifying stopped review for #' + config.resumeIssue);
-      const item = await prepareReview(gh, workspace, config.resumeIssue, config.resumeHead);
-      signal.throwIfAborted();
-      report.items.push(item);
-      last = '#' + item.number + ' ' + item.stage + ' ' + item.status;
-      save();
+      await restoreReview({ gh, workspace, config, signal, report, save });
     }
     usage = await usageClient(signal);
     usage.power = () => readPower(signal);
@@ -339,7 +409,13 @@ async function main(config) {
       }
     }
     if (config.mode === 'doctor') {
-      info('GitHub, labels and remote verified. ' + JSON.stringify(selectModels(await usage.models())));
+      info(
+        (settings.localIssues
+          ? 'Local issues and main verified. '
+          : gh.local
+            ? 'GitHub reads and remote verified. '
+            : 'GitHub, labels and remote verified. ') + JSON.stringify(selectModels(await usage.models())),
+      );
       const { battery, onAC } = await usage.power();
       const source = onAC ? 'AC power' : 'battery limit active';
       info(`Weekly remaining ${await usage.read()}%, battery ${battery}% (${source})`);
@@ -353,6 +429,7 @@ async function main(config) {
   } catch (err) {
     if (!live) throw err;
     report.stop = reason(signal.reason ?? err);
+    if (localInbox) report.failedRun = true;
     if (signal.reason?.message !== 'Paused at checkpoint') process.exitCode = 1;
     if (unfinished(report) || signal.reason?.message === 'Paused at checkpoint') {
       report.suspended = signal.reason?.message === 'Paused at checkpoint' ? 'paused' : 'stopped';

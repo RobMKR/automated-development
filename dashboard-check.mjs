@@ -1,6 +1,8 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { serverFor, startArgs } from './dashboard.mjs';
+import { publicReport } from './inbox.mjs';
+import { fingerprint } from './settings.mjs';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 const port = 47192;
@@ -29,6 +31,10 @@ const fixture = serverFor(
   {
     async status() {
       const snapshot = structuredClone(state);
+      if (snapshot.inbox?.messages.length > 200) {
+        snapshot.inbox.messages = snapshot.inbox.messages.slice(0, 200);
+        snapshot.inbox.more = snapshot.inbox.messages.at(-1).id;
+      }
       if (delayNextRead) {
         delayNextRead = false;
         await pause(1150);
@@ -37,6 +43,38 @@ const fixture = serverFor(
     },
     async action(op, d) {
       actions.push(op);
+      if (op === 'history') {
+        assert.equal(d.version, state.inbox.version);
+        if (state.inbox.messages.length > 200) {
+          assert.equal(d.before, state.inbox.messages[199].id);
+          return { inbox: { version: d.version, messages: state.inbox.messages.slice(200) } };
+        }
+        assert.equal(d.before, state.inbox.more);
+        return { inbox: {
+          version: d.version,
+          messages: [{
+            id: '4'.repeat(64), time: '2025-12-01T00:00:00.000Z',
+            text: 'Earlier batch completed', unread: true,
+          }],
+        } };
+      }
+      if (op === 'read') {
+        if (['over-page', 'filtered-arrival'].includes(state.inbox.version)) {
+          assert.deepEqual(d.ids, [state.inbox.messages[200].id]);
+          state.inbox.version = 'boundary-read';
+        }
+        for (const m of state.inbox.messages)
+          if (d.ids.includes(m.id)) m.unread = false;
+      }
+      if (op === 'alerts') state.inbox.alerts = d.enabled;
+      if (op === 'answer') {
+        assert.equal(d.number, 321);
+        assert.equal(d.question, 'a'.repeat(64));
+        assert.equal(d.answer, 'Keep the existing default.');
+        const question = state.inbox.messages.find((m) => m.question);
+        question.action = false;
+        delete question.question;
+      }
       if (['queue', 'remove'].includes(op)) {
         await pause(400);
         if (failWrite) {
@@ -107,7 +145,10 @@ fixture.listen(port, '127.0.0.1');
 await once(fixture, 'listening');
 let browser;
 try {
-  const exe = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const exe =
+    process.platform === 'linux'
+      ? '/usr/bin/chromium'
+      : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   browser = await chromium.launch({ headless: true, executablePath: existsSync(exe) ? exe : undefined });
   const page = await browser.newPage({ hasTouch: true, viewport: { width: 1360, height: 880 } });
   const errors = [];
@@ -345,6 +386,33 @@ try {
   assert.equal(await page.textContent('#progress'), active.activity);
   assert.doesNotMatch(await page.textContent('#workFeed'), /checkout.tsx/);
   assert.match(await page.textContent('#refs'), /PR #314/);
+  const direct = structuredClone(active);
+  const milestone = { time: ago(190), label: 'Preparing test image' };
+  const checks = {
+    binding: fingerprint, started: report.started,
+    items: [{ ...active, pr: undefined, activity: milestone.label, lastActivity: milestone.time }],
+    events: [{ ...report.events.at(-1), time: ago(200), heartbeat: ago(1), actions: [milestone] }],
+  };
+  const showChecks = async () => {
+    const projected = publicReport(checks);
+    Object.assign(active, projected.items[0], { pr: undefined });
+    report.events[report.events.length - 1] = projected.events[0];
+    await page.evaluate(() => import('/app.js').then((m) => m.load()));
+  };
+  await showChecks();
+  assert.match(await page.textContent('#workHealth'), /Quiet/);
+  const oldTime = await page.getAttribute('#last', 'title');
+  const progress = { time: ago(2), label: 'Running npm run test:ui' };
+  checks.items[0].activity = progress.label;
+  checks.items[0].lastActivity = progress.time;
+  checks.events[0].actions.push(progress, { time: ago(1), label: 'Untrusted script output' });
+  await showChecks();
+  assert.notEqual(await page.getAttribute('#last', 'title'), oldTime);
+  assert.match(await page.textContent('#workHealth'), /Recent activity/);
+  assert.equal(await page.textContent('#progress'), progress.label);
+  assert.match(await page.textContent('#workFeed'), /Running npm run test:ui/);
+  assert.doesNotMatch(await page.textContent('#workFeed'), /Untrusted script output/);
+  Object.assign(active, direct);
   report.events.at(-1).result = 'Playwright failed';
   active.stage = 'review';
   active.activity = 'Inspecting the Git changes';
@@ -646,6 +714,222 @@ try {
   assert.deepEqual(actions.slice(beforeResume), ['resume-issue']);
   await page.click('#queue');
   assert.equal(await resumeRow.count(), 0);
+  assert.ok(await page.isHidden('#inbox'));
+  state.live = false;
+  state.report = null;
+  state.control = { mode: 'unavailable' };
+  await reload();
+  assert.ok(await page.isDisabled('#start'));
+  assert.match(await page.textContent('#runNotice'), /saved run/);
+  state.live = true;
+  state.control = { mode: 'legacy' };
+  await reload();
+  assert.ok(await page.isVisible('#stop'));
+  assert.ok(await page.isEnabled('#stop'));
+  for (const id of ['pause', 'after', 'continue', 'resume']) assert.ok(await page.isHidden('#' + id));
+  state.live = false;
+  state.control = { mode: 'idle' };
+  const example = {
+    id: '1'.repeat(64), time: '2026-01-01T00:00:00.000Z', title: 'Sample case',
+    number: 321, text: 'Which default should we use?', action: true, unread: true,
+    question: 'a'.repeat(64),
+  };
+  state.inbox = {
+    alerts: false,
+    messages: [example, {
+      id: '2'.repeat(64), text: 'Queue exhausted', time: example.time, unread: true,
+    }],
+  };
+  await page.setViewportSize({ width: 375, height: 800 });
+  await reload();
+  await page.focus('#inbox');
+  await page.keyboard.press('Enter');
+  const originalInbox = state.inbox;
+  const selected = { ...example, action: false, question: undefined, text: 'Selected message' };
+  const incoming = { ...selected, id: 'b'.repeat(64), number: 322, text: 'Another issue' };
+  const arrival = { ...selected, id: 'c'.repeat(64), text: 'New message' };
+  state.inbox = { alerts: false, messages: [selected], version: 'initial' };
+  await reload();
+  const selectedThread = page.locator('#threadsList button').filter({ hasText: '#321' });
+  const selectedRead = page.locator('#messages article').filter({ hasText: selected.text }).locator('button');
+  const focused = (locator) => locator.evaluate((el) => el === document.activeElement);
+  await selectedThread.focus();
+  state.inbox.version = 'heartbeat';
+  await reload();
+  assert.ok(await focused(selectedThread));
+  state.inbox.messages.unshift(incoming);
+  state.inbox.version = 'new-thread';
+  await reload();
+  assert.ok(await focused(selectedThread));
+  await page.keyboard.press('Enter');
+  await selectedRead.focus();
+  state.inbox.version = 'another-heartbeat';
+  await reload();
+  assert.ok(await focused(selectedRead));
+  state.inbox.messages.unshift(arrival);
+  state.inbox.version = 'new-message';
+  await reload();
+  assert.ok(await focused(selectedRead));
+  await page.keyboard.press('Enter');
+  await selectedRead.waitFor({ state: 'hidden' });
+  assert.ok(!selected.unread && incoming.unread && arrival.unread);
+  const boundary = { ...example, text: 'Original question at the boundary?' };
+  const updates = Array.from({ length: 199 }, (_, index) => ({
+    ...selected, unread: true, id: (index + 1).toString(16).padStart(64, '0'), text: 'Update ' + index,
+  }));
+  state.inbox = {
+    alerts: false, version: 'full-threads',
+    messages: [...updates.map((m) => ({ ...m, number: incoming.number })), boundary],
+  };
+  await reload();
+  await page.click('#backMail');
+  await selectedThread.focus();
+  state.inbox.messages.unshift(incoming);
+  state.inbox.version = 'over-threads';
+  await reload();
+  assert.ok(await focused(selectedThread));
+  await page.keyboard.press('Enter');
+  assert.match(await page.textContent('#question'), /Original question/);
+  // Reading another page should not let a saved reply pull us back.
+  state.inbox = { alerts: false, version: 'draft-pages', messages: [boundary, ...updates.slice(0, 40).map((m) => ({ ...m }))] };
+  await reload();
+  await page.fill('#answer', 'Keep this draft.');
+  await page.click('#older');
+  await page.getByRole('button', { name: 'Mark displayed read' }).click();
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '21');
+  assert.ok(await page.isHidden('#answer'));
+  assert.equal(await page.locator('#messages article p').first().textContent(), 'Update 19');
+  await page.getByRole('button', { name: 'Newest', exact: true }).click();
+  assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  await page.fill('#answer', '');
+  state.inbox = { alerts: false, version: 'full-page', messages: [...updates, boundary] };
+  await reload();
+  await page.click('#backMail');
+  await selectedThread.press('Enter');
+  for (let i = 0; i < 9; i++) await page.click('#older');
+  const boundaryRead = page.locator('#messages article').filter({ hasText: boundary.text }).locator('button');
+  await page.fill('#answer', 'Keep this draft.');
+  await boundaryRead.focus();
+  state.inbox.messages.unshift(arrival);
+  state.inbox.version = 'over-page';
+  await reload();
+  assert.ok(await focused(boundaryRead));
+  assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  assert.match(await page.textContent('#question'), /Original question/);
+  const historyCalls = actions.filter((op) => op === 'history').length;
+  await reload();
+  assert.equal(actions.filter((op) => op === 'history').length, historyCalls);
+  assert.ok(await focused(boundaryRead));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '200');
+  assert.ok(!boundary.unread && boundary.action && arrival.unread && updates.every((m) => m.unread));
+  assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  await page.focus('#answer');
+  state.inbox.messages.unshift(incoming);
+  state.inbox.version = 'draft-refresh';
+  await reload();
+  assert.ok(await focused(page.locator('#answer')));
+  assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  await page.click('#log');
+  await reload();
+  await page.click('#inbox');
+  await page.waitForSelector('#answer:visible');
+  assert.equal(await page.inputValue('#answer'), 'Keep this draft.');
+  // A new question for the same issue must never inherit this reply.
+  state.inbox.messages[state.inbox.messages.length - 1] = {
+    ...boundary, id: '9'.repeat(64), question: 'e'.repeat(64), text: 'Replacement question?',
+  };
+  state.inbox.version = 'different-question';
+  await reload();
+  await page.waitForSelector('#answer:visible');
+  assert.equal(await page.textContent('#question'), 'Replacement question?');
+  assert.equal(await page.inputValue('#answer'), '');
+  await page.click('#backMail');
+  // Other updates keep this issue on page one, but only entry 200 matches.
+  const match = { ...boundary, unread: true };
+  state.inbox = { alerts: false, version: 'filtered-page', messages: [...updates, match] };
+  await reload();
+  await page.fill('#mailSearch', 'BOUNDARY');
+  await selectedThread.focus();
+  state.inbox.messages.unshift(arrival);
+  state.inbox.version = 'filtered-arrival';
+  await reload();
+  assert.ok(await focused(selectedThread));
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#messages article').count(), 1);
+  await boundaryRead.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '200');
+  assert.ok(await boundaryRead.isHidden());
+  assert.ok(!match.unread && arrival.unread && updates.every((m) => m.unread));
+  await page.click('#backMail');
+  state.inbox = originalInbox;
+  await reload();
+  await page.fill('#mailSearch', 'default');
+  await page.locator('#threadsList button').press('Enter');
+  assert.match(await page.textContent('#question'), /Which default/);
+  await page.fill('#answer', 'Keep the existing default.');
+  state.inbox.messages.push({
+    id: '3'.repeat(64), time: example.time, number: 321, title: example.title,
+    text: '<img src=x onerror=alert(1)>', unread: true,
+  });
+  await reload();
+  assert.equal(await page.inputValue('#answer'), 'Keep the existing default.');
+  assert.equal(await page.locator('#messages img').count(), 0);
+  await page.locator('#messages article button').first().click();
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '2');
+  assert.ok(example.action && !example.unread);
+  assert.ok(state.inbox.messages[2].unread);
+  await page.check('#alerts');
+  await page.waitForSelector('#submitReply:enabled');
+  assert.equal(state.inbox.alerts, true);
+  await page.route('**/api/status', (r) => r.abort());
+  await reload();
+  assert.ok(await page.isDisabled('#submitReply'));
+  await page.unroute('**/api/status');
+  await reload();
+  assert.equal(await page.inputValue('#answer'), 'Keep the existing default.');
+  await page.click('#submitReply');
+  await page.waitForSelector('#reply', { state: 'hidden' });
+  assert.equal(actions.at(-1), 'answer');
+  const earlier = {
+    id: '5'.repeat(64), time: '2025-12-02T00:00:00.000Z', number: example.number, title: example.title,
+    text: 'Retain whole word matching', unread: true,
+  };
+  const recent = Array.from({ length: 21 }, (_, index) => ({
+    ...earlier, id: (index + 16).toString(16).repeat(32), time: example.time,
+    text: 'Later update ' + index,
+  }));
+  state.inbox.messages.push(...recent, earlier);
+  await reload();
+  await page.fill('#mailSearch', 'WHOLE WORD');
+  await page.locator('#threadsList button').press('Enter');
+  assert.equal(await page.locator('#messages article').count(), 1);
+  assert.match(await page.textContent('#messages'), /Retain whole word matching/);
+  await page.getByRole('button', { name: 'Mark displayed read' }).click();
+  await page.waitForSelector('#messages article button', { state: 'hidden' });
+  assert.ok(!earlier.unread);
+  assert.ok(recent.every((message) => message.unread));
+  assert.ok(state.inbox.messages[2].unread);
+  await page.fill('#mailSearch', '#' + example.number);
+  await page.locator('#threadsList button').press('Enter');
+  assert.equal(await page.locator('#messages article').count(), 20);
+  assert.match(await page.textContent('#messages'), /<img/);
+  assert.equal(await page.locator('#messages img').count(), 0);
+  await page.fill('#mailSearch', '');
+  await page.click('#batches');
+  assert.match(await page.textContent('#messages'), /Queue exhausted/);
+  state.inbox.more = '3'.repeat(64);
+  state.inbox.version = 'fixture-history';
+  await reload();
+  await page.click('#moreHistory');
+  await page.waitForFunction(() => document.querySelector('#messages').textContent.includes('Earlier batch'));
+  assert.equal(actions.at(-1), 'history');
+  assert.equal(await page.locator('#messages article').count(), 2);
+  await page.fill('#mailSearch', 'earlier batch');
+  assert.equal(await page.locator('#messages article').count(), 1);
+  assert.ok(state.inbox.messages[1].unread);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
   console.log(
     'Isolated UI passed: keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',

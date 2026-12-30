@@ -71,6 +71,7 @@ export class Github {
     this.signal = signal;
   }
   async api(path, method = 'GET', body, global = false) {
+    check(!settings.localIssues, 'GitHub disabled for local issues');
     check(settings.delivery === 'direct' || method === 'GET', 'Local mode blocks GitHub writes');
     const args = [
       'api',

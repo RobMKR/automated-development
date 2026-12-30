@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gate, protocol, intentFile, controlStatus, resumeReport, unfinished } from './run-controls.mjs';
 import { options } from './options.mjs';
+import { settings } from './settings.mjs';
+import { restoredConfig } from './run-controls.mjs';
 const config = options([
   '--minutes',
   '90',
@@ -99,6 +102,7 @@ test('control CLI flags are mutually exclusive', () => {
 });
 
 import { work } from './runner.mjs';
+import { claimDigest } from './workflow.mjs';
 const task = (number) => ({
   number,
   title: 'Task ' + number,
@@ -150,6 +154,17 @@ test('resume goes to the saved worktree before queue selection even at the issue
   assert.equal(result, 'Issue limit reached');
   assert.equal(report.items.length, 2);
 });
+test('an interruption before first scope capture cannot adopt a closed or changed claim', async () => {
+  for (const edit of [{ state: 'closed' }, { title: 'Different task' }, { body: 'Changed scope' }]) {
+    const { report, run, gh } = batch();
+    report.items.push({ number: 1, status: 'running', stage: 'claim', claim: claimDigest(task(1)) });
+    gh.issue = async () => ({ ...task(1), ...edit });
+    await assert.rejects(
+      run(() => assert.fail('must not run')),
+      /changed claim/,
+    );
+  }
+});
 test('a requested pause unwinds at a boundary, preserving the task and blockers', async () => {
   const { report, run } = batch();
   let action;
@@ -175,4 +190,30 @@ test('a budget stop before recovery cannot start work', async () => {
     /reserve/,
   );
   assert.equal(unfinished(report).testFix, 2);
+});
+
+test('non-live runner commands reach preflight without a report or a live account', () => {
+  // Run the CLI entry point with fixture settings. Stop at the first service boundary.
+  const preload = `
+    import { Github } from '${new URL('./github.mjs', import.meta.url)}';
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    Github.prototype.preflight = async () => { throw Error('fixture preflight reached'); };
+  `;
+  for (const args of [['--doctor'], ['--init'], ['--plan'], ['--queue', '3'],
+    ['--queue-rebase', '3@' + 'a'.repeat(40)]]) {
+    const result = spawnSync(process.execPath, [
+      '--import', 'data:text/javascript,' + encodeURIComponent(preload), 'runner.mjs', ...args,
+    ], { cwd: import.meta.dirname, encoding: 'utf8', env: { NODE_TEST_CONTEXT: 'child-v8' } });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /fixture preflight reached/, args[0] + ' ' + result.stderr);
+  }
+});
+
+test('self-development cannot start or resume below the weekly reserve floor', (t) => {
+  const lower = options(['--reserve', '20']);
+  settings.selfDevelopment = true;
+  t.after(() => { delete settings.selfDevelopment; });
+  assert.throws(() => options(['--reserve', '29']), /reserve/);
+  assert.throws(() => restoredConfig(lower), /reserve/);
+  assert.equal(restoredConfig(config).stopAtPercent, 30);
 });

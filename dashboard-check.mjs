@@ -72,6 +72,28 @@ async function renderedIcon(icon) {
   });
 }
 
+// Hold the preparation response until navigation is complete, even on fast machines.
+async function checkLateConfirmation(page, returnToInbox) {
+  const release = Promise.withResolvers();
+  await page.route('**/api/read', async (route) => {
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    const [request] = await Promise.all([page.waitForRequest('**/api/read'), page.click('#readAll')]);
+    assert.ok(request.postDataJSON().prepare);
+    await page.click('#queue');
+    if (returnToInbox) await page.click('#inbox');
+  } finally {
+    release.resolve();
+  }
+  await page.waitForSelector('#refresh:enabled', { state: 'attached' });
+  assert.equal(await page.locator('#confirmReads[open]').count(), 0);
+  await page.click('#log');
+  assert.equal(await page.getAttribute('#log', 'aria-pressed'), 'true');
+  await page.click('#inbox');
+}
+
 async function checkConversation(view, width, mode, refresh) {
   const entries = view.locator('#messages article');
   assert.equal(await entries.count(), 15);
@@ -113,6 +135,14 @@ async function checkConversation(view, width, mode, refresh) {
   assert.ok(await summary.evaluate((s) => s === document.activeElement && s.parentNode.open));
   assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await summary.press('Space');
+  // This earlier revision only appears in the disclosure, never in a final handoff.
+  await view.fill('#mailSearch', 'A'.repeat(40));
+  assert.equal(await view.locator('#threadsList button').count(), 1);
+  await view.click('#threadsList button');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.textContent(), /Implementation submitted/);
+  await view.fill('#mailSearch', '');
+  await view.click('#threadsList button');
   await view.locator('#onlyUnread').press('Enter');
   assert.equal(await entries.count(), 10);
   await view.locator('#onlyUnread').press('Space');
@@ -1054,6 +1084,8 @@ try {
   Object.assign(conversation[0], { question: 'd'.repeat(64) });
   state.inbox = { alerts: false, messages: conversation, version: 'conversation' };
   await reload();
+  await checkLateConfirmation(page, false);
+  await checkLateConfirmation(page, true);
   await page.locator('#threadsList button').press('Enter');
   await page.fill('#answer', 'Save the draft across receipt updates.');
   for (const width of [1360, 390]) {
@@ -1108,6 +1140,18 @@ try {
   assert.equal(await page.inputValue('#answer'), 'Save the draft across receipt updates.');
   await page.click('#onlyUnread');
   assert.match(await page.textContent('#messages'), /Needs input/);
+  await page.click('#readAll');
+  await page.click('#commitReads');
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '0');
+  assert.ok(await page.isVisible('#moreHistory'));
+  await page.click('#onlyUnread');
+  assert.ok(await page.isHidden('#moreHistory'));
+  assert.match(await page.textContent('#messages'), /All caught up/);
+  assert.match(await page.textContent('#mailStatus'), /0 unread · 1 need input/);
+  await page.fill('#mailSearch', '');
+  assert.match(await page.textContent('#threadsList'), /Turn off Unread only/);
+  await page.click('#onlyUnread');
+  assert.ok(await page.isVisible('#moreHistory'));
   await page.close();
 
   // Exercise the same HTTP allowlist and asset bindings with a fictional Inbox.
@@ -1307,12 +1351,37 @@ try {
     assert.ok(await view.isDisabled('#readAll'));
     await view.keyboard.press('Escape');
     await view.waitForSelector('#onlyUnread:enabled:focus');
+
+    // The same port can switch to a connected server without a network failure.
+    box = { alerts: true, version: 'before-switch', messages: fictionalThread(example) };
+    await poll();
+    assert.ok(await view.isEnabled('#readAll'));
+    const forbidden = (route) => route.fulfill({ status: 403, json: { error: 'Dashboard mode changed' } });
+    if (width === 375) {
+      await view.route('**/api/alerts', forbidden);
+      await view.click('#alerts');
+      await view.waitForSelector('#historyNotice:visible');
+      assert.ok(await view.isChecked('#alerts'));
+    } else {
+      if (width === 390) {
+        await view.click('#readAll');
+        await view.waitForSelector('#confirmReads:visible');
+      }
+      await view.route('**/api/status', forbidden);
+      await poll();
+    }
+    assert.equal(await view.locator('#confirmReads[open]').count(), 0);
+    assert.match(await view.textContent('#historyNotice'), /Reload/);
+    assert.equal(await view.locator('#connection.on').count(), 0);
+    for (const selector of ['#readAll', '#alerts', '#commitReads', '#moreHistory', '.receipt'])
+      assert.ok(await view.locator(selector).first().isDisabled(), selector);
+    assert.equal(await view.locator('#messages article').count(), 15);
     await view.close();
   }
   assert.deepEqual(seen, [
     'read', 'alerts', 'prepare', 'prepare', 'prepare',
     'read', 'alerts', 'prepare', 'prepare', 'prepare',
-    'read', 'alerts', 'prepare', 'prepare', 'prepare',
+    'read', 'alerts', 'prepare', 'prepare', 'prepare', 'prepare',
   ]);
   assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);

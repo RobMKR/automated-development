@@ -14,6 +14,8 @@ npm start -- --profile NAME --offline
 
 Open the printed `http://127.0.0.1:PORT` address on this machine. **Offline viewing** opens Inbox on the profile's configured port. The viewer needs the saved profile and local state. It works with the target checkout missing and credentials unavailable. It never checks Git, GitHub, Projects, Slack, Codex, Docker or power, recovers runs, starts workers or delivers notifications. A **Localhost disconnected** warning means the page lost access to its local server. It retries automatically and disables writes until the server responds.
 
+**Reload required** means the server no longer accepts this view, for example after a profile or mode change on the same port. The last snapshot stays readable. Polling and writes stop until you reload. Check which server is running before reopening the page.
+
 Search the loaded messages, switch between issues and runs, or load earlier history. If another tab changes history while a page loads, the viewer rebuilds the open pages once from a fresh snapshot. If history changes again, the last complete view stays available and the next automatic refresh tries again.
 
 The viewer can save [Inbox receipts](#private-inbox) for individual messages, the displayed page or a confirmed selection across this profile. It can also change the alert preference for future runs. Both use the existing private state and writer lock. If a worker holds the lock, retry after it finishes. Reading a question leaves it pending. Replies, queue edits, service refresh and run controls require the connected dashboard.
@@ -254,7 +256,7 @@ Reports and locks live in a private per-target directory under `~/.automated-dev
 
 ### Private Inbox
 
-Local delivery profiles without Slack have an **Inbox** on the loopback dashboard. **Issues** groups conversations across runs. **Runs** shows batch summaries. **Activity** and **Needs input** still show the latest run and current queue. Search by issue number, title, speaker or displayed text. Clear search to see the rest of the thread.
+Local delivery profiles without Slack have an **Inbox** on the loopback dashboard. **Issues** groups conversations across runs. **Runs** shows batch summaries. **Activity** and **Needs input** still show the latest run and current queue. Search by issue number, title, speaker, displayed text or full revision ID. Clear search to see the rest of the thread.
 
 Each conversation opens at the newest 20 matching entries. Use **Earlier messages** to go back. **Unread only** works with search in Issues and Runs. Both filters apply to loaded history. Use **Load earlier history** to extend the search in 200-entry increments. The unread and pending counts include all pages. Turn off the filter to see read questions. Replies stay in this tab through updates and return only for the same verified question. Closing or reloading the page clears unsent text.
 

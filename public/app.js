@@ -77,6 +77,8 @@ if (localIssues) {
 const storageKey = (key) => document.body.dataset.repo + ':' + document.body.dataset.mode + ':' + key;
 let data = {},
   tab = viewing ? 'inbox' : 'queue',
+  inboxVisit = 0,
+  reloadRequired = false,
   revision = 0,
   busy = false,
   lastList = '',
@@ -108,6 +110,7 @@ function alertUser(msg) {
   $('message').textContent = msg;
 }
 class ConnectionLost extends Error {}
+class ViewerChanged extends Error {}
 
 async function api(path, body) {
   const headers = { 'X-Automation': 'dashboard', 'X-Profile': document.body.dataset.binding };
@@ -125,6 +128,7 @@ async function api(path, body) {
   } catch (error) {
     throw new ConnectionLost(error.message);
   }
+  if (viewing && res.status === 403) throw new ViewerChanged();
   const json = JSON.parse(text);
   if (!res.ok) {
     const error = Error(json.error || 'Request failed');
@@ -185,11 +189,12 @@ function queueEdit(path, body) {
   });
 }
 async function action(path, body = {}) {
-  if (viewing && !['alerts', 'read'].includes(path)) return;
+  if (reloadRequired || (viewing && !['alerts', 'read'].includes(path))) return;
   if (busy) return;
   if (path === 'queue' || path === 'remove') return queueEdit(path, body);
   if (edits.size && path !== 'stop') return;
   const reading = path === 'read' && $('messages').contains(document.activeElement);
+  const visit = inboxVisit;
   revision++;
   busy = true;
   if (path === 'alerts') pendingAlerts = body.enabled;
@@ -199,6 +204,8 @@ async function action(path, body = {}) {
   try {
     const result = await api(path, body);
     if (path === 'read' && body.prepare) {
+      // A modal under a hidden Inbox would make the entire dashboard inert.
+      if (visit !== inboxVisit || $('mail').hidden) return;
       const { selection, count } = result;
       if (!selection || count !== body.count) throw Error('Refresh Inbox and select again.');
       $('readTitle').textContent = 'Mark ' + count + ' unread ' + (count === 1 ? 'message' : 'messages') + ' read?';
@@ -215,6 +222,7 @@ async function action(path, body = {}) {
     }
     if (path === 'start' || path === 'resume' || path === 'resume-issue') switchTab('log');
   } catch (err) {
+    if (err instanceof ViewerChanged) return requireReload();
     alertUser(path === 'read' ? 'Read update unconfirmed. Refresh and check the remaining unread count.' : err.message);
   } finally {
     pendingAlerts = undefined;
@@ -222,7 +230,7 @@ async function action(path, body = {}) {
     controls();
     list();
     await load();
-    if (document.activeElement === document.body && tab === 'inbox') {
+    if (visit === inboxVisit && document.activeElement === document.body && tab === 'inbox') {
       if (reading) $('threadTitle').focus();
       else if (path === 'read' && !body.ids && !$('confirmReads').open) focusReadControl();
     }
@@ -989,7 +997,7 @@ function replaceMailRows(container, rows) {
 const inboxQuery = () => $('mailSearch').value.toLowerCase().trim();
 function matchesInbox(m, query) {
   return (!onlyUnread || m.unread) &&
-    [m.number && '#' + m.number, m.title, m.actor, m.outcome, m.text].join(' ').toLowerCase().includes(query);
+    [m.number && '#' + m.number, m.title, m.actor, m.outcome, m.text, m.revision].join(' ').toLowerCase().includes(query);
 }
 function messageRow(m, writable) {
   const row = el('article');
@@ -1052,7 +1060,8 @@ function renderInbox(keepPosition = true) {
   $('unread').textContent = unread;
   $('inbox').setAttribute('aria-label', 'Inbox · ' + unread + ' unread');
   if (tab !== 'inbox') return;
-  $('moreHistory').hidden = !box.more;
+  const caughtUp = onlyUnread && unread === 0;
+  $('moreHistory').hidden = !box.more || caughtUp;
   $('moreHistory').disabled = !connected || busy || !!edits.size;
   $('alerts').checked = pendingAlerts ?? box.alerts;
   $('alerts').disabled = !connected || busy || !!edits.size;
@@ -1068,16 +1077,17 @@ function renderInbox(keepPosition = true) {
   $('onlyUnread').setAttribute('aria-pressed', String(onlyUnread));
   const idle = writable && !data.live && data.control?.mode === 'idle';
   // A pagination cursor can change on a heartbeat without changing any row.
-  const key = JSON.stringify([box.messages, unread, box.pending, thread, batches, query, onlyUnread, offset, connected, writable, idle]);
+  const key = JSON.stringify([box.messages, unread, box.pending, !!box.more, thread, batches, query,
+    onlyUnread, offset, connected, reloadRequired, writable, idle]);
   if (mailKey === key) return;
   mailKey = key;
   $('mailStatus').textContent = unread + ' unread · ' + (box.pending ?? active.length) + ' need input' +
-    (connected ? '' : viewing ? ' · Localhost disconnected' : ' · Offline');
+    (connected ? '' : reloadRequired ? ' · Reload required' : viewing ? ' · Localhost disconnected' : ' · Offline');
   $('threadsList').hidden = !!thread || batches;
   $('conversation').hidden = !$('threadsList').hidden;
   const matches = (m) => matchesInbox(m, query);
-  const emptyMatch = box.more ? 'No matches in loaded history. Load earlier history to keep looking.'
-    : onlyUnread && !unread ? 'All caught up. Turn off Unread only to see read questions.' : '';
+  const emptyMatch = caughtUp ? 'All caught up. Turn off Unread only to see read questions.'
+    : box.more ? 'No matches in loaded history. Load earlier history to keep looking.' : '';
   const groups = new Map();
   for (const m of box.messages) {
     if (!m.number) continue;
@@ -1445,6 +1455,7 @@ $('resetFilters').onclick = () => {
 };
 $('labelFilter').onchange = $('eligible').onchange = choices;
 function switchTab(name) {
+  if (tab === 'inbox' && name !== 'inbox') inboxVisit++;
   if (name !== 'inbox') extraHistory = 0;
   tab = name;
   for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).setAttribute('aria-pressed', String(t === tab));
@@ -1461,8 +1472,23 @@ function missingInboxSelection(messages) {
     (mailKey?.startsWith('issue-') && !messages.some((m) => 'issue-' + m.number === mailKey && matchesInbox(m, query)));
 }
 
+// A different profile or dashboard mode may now own this port. Keep the
+// last snapshot readable, but never retry a write or reload into another mode.
+function requireReload() {
+  reloadRequired = true;
+  connected = false;
+  clearTimeout(timer);
+  $('confirmReads').close();
+  $('connection').className = 'local';
+  $('connection').textContent = 'Reload required';
+  $('offline').hidden = true;
+  $('historyNotice').textContent = 'The local server no longer accepts this view. Reload the page to reconnect.';
+  $('historyNotice').hidden = false;
+  renderInbox();
+}
+
 export async function load(retryHistory = true) {
-  if (busy || edits.size) return;
+  if (reloadRequired || busy || edits.size) return;
   const id = ++revision;
   clearTimeout(timer);
   try {
@@ -1510,6 +1536,7 @@ export async function load(retryHistory = true) {
     else render();
   } catch (error) {
     if (id !== revision) return;
+    if (error instanceof ViewerChanged) return requireReload();
     if (viewing && !(error instanceof ConnectionLost)) {
       // Another tab can replace the snapshot mid-page. Discard every partial
       // page and retry once without touching the rendered selection or focus.
@@ -1535,7 +1562,7 @@ export async function load(retryHistory = true) {
     list();
     controls();
   } finally {
-    if (id === revision) timer = setTimeout(load, data.live ? 2000 : 6500);
+    if (id === revision && !reloadRequired) timer = setTimeout(load, data.live ? 2000 : 6500);
   }
 }
 $('settings').onsubmit = (e) => {

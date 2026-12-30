@@ -59,13 +59,14 @@ const stages = {
 };
 const repo = 'https://github.com/' + document.body.dataset.repo + '/';
 const localIssues = document.body.dataset.localIssues === 'true';
+const viewing = document.body.dataset.offline === 'true';
 if (localIssues) {
   document.querySelector('a.repo').removeAttribute('href');
   $('reserve').min = '30';
 }
 const storageKey = (key) => document.body.dataset.repo + ':' + document.body.dataset.mode + ':' + key;
 let data = {},
-  tab = 'queue',
+  tab = viewing ? 'inbox' : 'queue',
   revision = 0,
   busy = false,
   lastList = '',
@@ -85,7 +86,7 @@ function el(tag, text, cls) {
 }
 function link(label, url) {
   const a = el('a', label);
-  if (!localIssues && url.startsWith(repo)) {
+  if (!viewing && !localIssues && url.startsWith(repo)) {
     a.href = url;
     a.target = '_blank';
     a.rel = 'noreferrer';
@@ -98,6 +99,7 @@ function alertUser(msg) {
 }
 async function api(path, body) {
   const headers = { 'X-Automation': 'dashboard', 'X-Profile': document.body.dataset.binding };
+  headers['X-View'] = viewing ? 'offline' : 'connected';
   const req = { headers, signal: AbortSignal.timeout(125000) };
   if (body) {
     headers['Content-Type'] = 'application/json';
@@ -161,9 +163,11 @@ function queueEdit(path, body) {
   });
 }
 async function action(path, body = {}) {
+  if (viewing && !['alerts', 'read'].includes(path)) return;
   if (busy) return;
   if (path === 'queue' || path === 'remove') return queueEdit(path, body);
   if (edits.size && path !== 'stop') return;
+  const reading = viewing && path === 'read' && $('messages').contains(document.activeElement);
   revision++;
   busy = true;
   if (path === 'alerts') pendingAlerts = body.enabled;
@@ -186,6 +190,7 @@ async function action(path, body = {}) {
     controls();
     list();
     await load();
+    if (reading && document.activeElement === document.body) $('threadTitle').focus();
   }
 }
 function queueCounts(issues) {
@@ -237,6 +242,7 @@ function runControls() {
       : '');
 }
 function controls() {
+  if (viewing) return;
   const { live, battery, usage } = data;
   const issues = displayIssues();
   const limits = cfg(),
@@ -970,7 +976,7 @@ function renderInbox(keepPosition = true) {
   if (mailKey === key) return;
   mailKey = key;
   $('mailStatus').textContent = unread + ' unread · ' + (box.pending ?? active.length) + ' need input' +
-    (connected ? '' : ' · Offline');
+    (connected ? '' : viewing ? ' · Localhost disconnected' : ' · Offline');
   $('threadsList').hidden = !!thread || batches;
   $('conversation').hidden = !$('threadsList').hidden;
   const matches = (m) => matchesInbox(m, query);
@@ -992,7 +998,10 @@ function renderInbox(keepPosition = true) {
         (count ? ' · ' + count + ' unread' : '') + (group.some((m) => m.action) ? ' · Needs input' : '')));
       rows.push(row);
     }
-    replaceMailRows($('threadsList'), rows.length ? rows : [el('p', 'No matching issues')]);
+    const empty = viewing && !box.messages.length && !query
+      ? 'No saved messages yet. History will appear here after a local run.'
+      : 'No matching issues';
+    replaceMailRows($('threadsList'), rows.length ? rows : [el('p', empty)]);
     return;
   }
   const history = batches
@@ -1047,6 +1056,7 @@ function renderInbox(keepPosition = true) {
   if (question) selectedQuestion = { key: question.question, messageId: question.id };
   else if (!keepPosition || !box.more || box.messages.some((m) => m.id === selectedQuestion?.messageId))
     selectedQuestion = undefined;
+  if (viewing) return;
   $('reply').hidden = !question;
   if ($('reply').dataset.key !== question?.question) {
     const saved = replyDrafts.get(question?.question);
@@ -1083,6 +1093,7 @@ $('reply').onsubmit = (event) => {
 };
 
 function list() {
+  if (viewing) return renderInbox();
   renderInbox();
   const { live, report: r } = data,
     issues = displayIssues();
@@ -1219,7 +1230,7 @@ const sortNames = {
 };
 let queueOrder = defaultOrder;
 try {
-  queueOrder = issueOrder(localStorage.getItem(storageKey('order')) || defaultOrder);
+  if (!viewing) queueOrder = issueOrder(localStorage.getItem(storageKey('order')) || defaultOrder);
 } catch {}
 const activeOrder = () => (data.live ? data.report?.config?.order || defaultOrder : queueOrder);
 const pickerOrder = () => $('primarySort').value + ',' + $('secondarySort').value;
@@ -1397,7 +1408,8 @@ export async function load() {
     connected = true;
     $('connection').textContent = 'Localhost:' + location.port;
     $('connection').className = 'local on';
-    render();
+    if (viewing) renderInbox();
+    else render();
   } catch {
     if (id !== revision) return;
     connected = false;
@@ -1406,9 +1418,9 @@ export async function load() {
     $('state').textContent = 'Offline';
     $('state').classList.remove('live');
     focusKey = '';
-    $('connection').textContent = 'Offline';
+    $('connection').textContent = viewing ? 'Localhost disconnected' : 'Offline';
     $('connection').className = 'local';
-    tick();
+    if (!viewing) tick();
     list();
     controls();
   } finally {
@@ -1449,10 +1461,17 @@ $('add').onclick = () => {
 $('close').onclick = () => $('picker').close();
 $('search').oninput = choices;
 for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).onclick = () => switchTab(t);
-try {
-  setForm(JSON.parse(localStorage.getItem(storageKey('run')) || '{}'));
-} catch {}
-setInterval(tick, 1000);
-controls();
-list();
+if (viewing) {
+  document.title = 'Offline Inbox · ' + document.body.dataset.repo;
+  $('inbox').setAttribute('aria-pressed', 'true');
+  $('offline').textContent = 'Lost connection to the local Inbox. Reconnecting…';
+  $('answer').disabled = $('submitReply').disabled = true;
+} else {
+  try {
+    setForm(JSON.parse(localStorage.getItem(storageKey('run')) || '{}'));
+  } catch {}
+  setInterval(tick, 1000);
+  controls();
+  list();
+}
 load();

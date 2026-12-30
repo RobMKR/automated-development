@@ -2,7 +2,23 @@
 
 Run a GitHub issue queue from a Mac. Astra checks the scope, Sol implements in a separate Git worktree, Docker runs the target project's npm scripts, and Astra reviews the result. The dashboard shows the current stage, recent actions, elapsed time, checks, review rounds and remaining weekly usage.
 
-**Already have local profiles?** Follow [Install the reviewed inbox offline](#install-the-reviewed-inbox-offline) to add the inbox and test macOS alerts. For a new project, see [Quick start with GitHub](#quick-start-with-github).
+**Already have local profiles?** [Open saved Inbox history](#view-local-inbox-history-offline) with the viewer. The separate [offline installation walkthrough](#install-the-reviewed-inbox-offline) covers the reviewed inbox patch and macOS alert tests. For a new project, see [Quick start with GitHub](#quick-start-with-github).
+
+## View local Inbox history offline
+
+From the automation installation, choose an existing profile with local delivery and Slack disabled. Both GitHub-backed local queues and activated file-based self-development profiles work. Replace `NAME` with the explicit profile name.
+
+```sh
+npm start -- --profile NAME --offline
+```
+
+Open the printed `http://127.0.0.1:PORT` address on this machine. **Offline viewing** opens Inbox on the profile's configured port. The viewer needs the saved profile and local state. It works with the target checkout missing and credentials unavailable. It never checks Git, GitHub, Projects, Slack, Codex, Docker or power, recovers runs, starts workers or delivers notifications. A **Localhost disconnected** warning means the page lost access to its local server. It retries automatically and disables writes until the server responds.
+
+Search the loaded messages, switch between issues and runs, or load earlier history. The only changes available are read receipts for displayed messages and the profile's alert preference for future runs. These use the existing private state and writer lock. If a worker holds the lock, retry the change after it finishes. Marking a question read leaves it pending. Replies, queue edits, service refresh and run controls require the connected dashboard.
+
+The viewer applies the same profile binding and summary filters as [Private Inbox](#private-inbox). An empty Inbox can mean the profile has no matching, readable history. Damaged, unbound or differently bound records may be omitted. Filtered titles and messages can still contain private information. Anyone with local access to the port can view history and change receipts or preferences. Keep the port private and close the tab when finished.
+
+Press **Control-C** in the launch terminal to stop the viewer. Closing the tab alone leaves the server running. To return to connected mode, restore the checkout and normal access, run `npm start -- --profile NAME` and reopen the page. Normal startup may contact services and recover interrupted work. Answer eligible questions from the connected Inbox. To undo offline preference changes, restore the checkbox before stopping. Saved receipts persist across restarts.
 
 ## Install the reviewed inbox offline
 

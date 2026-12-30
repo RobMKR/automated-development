@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { lstatSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fingerprint, fixture, settings, stateDir } from './settings.mjs';
-import { check } from './github.mjs';
+import { check } from './check.mjs';
 import { issueOrder } from './issue-order.mjs';
 import { archiveName, archivePattern, checkpointMessages, identified, validId } from './message-ids.mjs';
 
@@ -492,6 +492,10 @@ export function inboxPage(box, before) {
 }
 
 export function updateInbox(op, data, dir = stateDir, history = historyReader(dir)) {
+  if (op === 'history') {
+    check(typeof data.before === 'string' && /^[a-f0-9]{64}$/.test(data.before), 'Invalid cursor');
+    return { inbox: inboxPage(history(data.version), data.before) };
+  }
   if (op === 'alerts') {
     check(typeof data.enabled === 'boolean', 'Expected a preference');
     write(preference(dir), data.enabled);

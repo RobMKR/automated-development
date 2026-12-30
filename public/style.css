@@ -1684,6 +1684,49 @@ dialog::backdrop {
   }
 }
 
+.viewerOnly,
+[data-offline="true"] :is(.repo, #refresh, .title, footer, #picker, #reply, #items, .activity nav),
+[data-offline="true"] .layout > :not(.activity) {
+  display: none;
+}
+[data-offline="true"] .viewerOnly {
+  display: block;
+}
+[data-offline="true"] header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+[data-offline="true"] .bar {
+  gap: 10px;
+  font-size: 13px;
+  color: var(--mint);
+}
+[data-offline="true"] .wrap {
+  max-width: 820px;
+}
+[data-offline="true"] .layout {
+  display: block;
+}
+.viewerIntro {
+  margin: 24px 0;
+  overflow-wrap: anywhere;
+}
+.viewerIntro small, .viewerIntro p {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: normal;
+}
+[data-offline="true"] :focus {
+  scroll-margin-top: 80px;
+}
+@media (max-width: 460px) {
+  [data-offline="true"] .brand {
+    display: none;
+  }
+}
+
 nav:has(#inbox:not([hidden])) {
   flex-wrap: wrap;
   gap: 0 12px;

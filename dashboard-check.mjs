@@ -143,7 +143,7 @@ const fixture = serverFor(
 );
 fixture.listen(port, '127.0.0.1');
 await once(fixture, 'listening');
-let browser;
+let browser, viewer;
 try {
   const exe =
     process.platform === 'linux'
@@ -930,11 +930,115 @@ try {
   assert.equal(await page.locator('#messages article').count(), 1);
   assert.ok(state.inbox.messages[1].unread);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.close();
+
+  // Exercise the same HTTP allowlist and asset bindings with a fictional Inbox.
+  let box = { messages: [], alerts: false };
+  const seen = [];
+  viewer = serverFor({
+    status: () => ({ inbox: box }),
+    action(op, body) {
+      seen.push(op);
+      if (op === 'read') {
+        assert.deepEqual(body.ids, [example.id]);
+        box.messages[0].unread = false;
+      } else if (op === 'alerts') box.alerts = body.enabled;
+      else throw Error('Unexpected offline action');
+    },
+  }, 0, { offline: true });
+  viewer.listen(0, '127.0.0.1');
+  await once(viewer, 'listening');
+  const origin = 'http://127.0.0.1:' + viewer.address().port;
+  const unexpected = [];
+  for (const width of [1360, 375]) {
+    const view = await browser.newPage({ viewport: { width, height: 820 }, reducedMotion: 'reduce' });
+    view.setDefaultTimeout(10000);
+    view.on('pageerror', (error) => errors.push(error.message));
+    await view.addInitScript(() => {
+      window.notificationAttempts = 0;
+      window.Notification = class {
+        static permission = 'denied';
+        static requestPermission() {
+          window.notificationAttempts++;
+          return Promise.resolve('denied');
+        }
+        constructor() { window.notificationAttempts++; }
+      };
+    });
+    let disconnected = false;
+    await view.route('**/*', (route) => {
+      const url = route.request().url();
+      if (!url.startsWith(origin + '/') ||
+          (url.includes('/api/') && !/^\/api\/(status|read|alerts|history)$/.test(new URL(url).pathname))) {
+        unexpected.push(url);
+        return route.abort();
+      }
+      if (disconnected && url.endsWith('/api/status')) return route.abort();
+      return route.continue();
+    });
+    box = { messages: [], alerts: false };
+    await view.goto(origin);
+    await view.waitForSelector('#mail:visible');
+    assert.match(await view.textContent('#threadsList'), /No saved messages/);
+    assert.match(await view.textContent('.viewerIntro'), /without --offline/);
+    assert.ok(await view.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches));
+    assert.ok(await view.isVisible('header .viewerOnly'));
+    assert.ok(await view.isHidden('#offline'));
+    assert.equal(await view.locator('a[href]').count(), 0);
+    for (const id of ['start', 'resume', 'queue', 'refresh', 'configure', 'add', 'submitReply'])
+      assert.ok(await view.isHidden('#' + id), id);
+    const poll = () => view.evaluate(() => import('/app.js').then((module) => module.load()));
+    box.messages = [
+      { ...example, action: true, unread: true, question: 'a'.repeat(64) },
+      { ...incoming, unread: true },
+    ];
+    await poll();
+    await view.focus('#mailSearch');
+    await view.keyboard.type(example.text);
+    const row = view.locator('#threadsList button');
+    assert.equal(await row.count(), 1);
+    await row.focus();
+    await view.keyboard.press('Space');
+    await view.waitForSelector('#threadTitle:focus');
+    assert.ok(await view.isHidden('#reply'));
+    assert.match(await view.textContent('#messages'), /Needs input/);
+    assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.AUTOMATION_TEST_SCREENSHOTS)
+      await view.screenshot({ path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/offline-' + width + '.png' });
+    const read = view.locator('#messages article button');
+    await read.focus();
+    await poll();
+    assert.ok(await read.evaluate((b) => b === document.activeElement && getComputedStyle(b).outlineStyle !== 'none'));
+    await view.keyboard.press('Enter');
+    await view.waitForFunction(() => document.getElementById('mailStatus').textContent.startsWith('1 unread'));
+    assert.match(await view.textContent('#messages'), /Needs input/);
+    assert.ok(box.messages[0].action && !box.messages[0].unread && box.messages[1].unread);
+    await view.check('#alerts');
+    await view.waitForSelector('#alerts:enabled');
+    assert.equal(box.alerts, true);
+    disconnected = true;
+    await poll();
+    assert.ok(await view.isVisible('#offline'));
+    assert.match(await view.textContent('#connection'), /Localhost disconnected/);
+    assert.ok(await view.isVisible('header .viewerOnly'));
+    assert.ok(await view.isDisabled('#alerts'));
+    assert.ok((await view.textContent('#messages')).includes(example.text));
+    disconnected = false;
+    await poll();
+    assert.ok(await view.isHidden('#offline'));
+    assert.ok(await view.isEnabled('#alerts'));
+    assert.ok(await view.isVisible('header .viewerOnly'));
+    assert.equal(await view.evaluate(() => window.notificationAttempts), 0);
+    await view.close();
+  }
+  assert.deepEqual(seen, ['read', 'alerts', 'read', 'alerts']);
+  assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
   console.log(
     'Isolated UI passed: keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',
   );
 } finally {
   await browser?.close();
+  viewer?.close();
   fixture.close();
 }

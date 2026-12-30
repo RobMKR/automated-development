@@ -342,7 +342,11 @@ test('confirmed unread snapshot covers legacy archives, excludes arrivals and re
   assert.equal(latest.unread, 1);
   assert.equal(latest.messages.find((m) => m.unread).time, later);
   assert.ok(!latest.messages.at(-1).unread);
-  const last = read({ prepare: latest.version, count: 1 });
+  // A separate reader sees the same unread message but owns a different version.
+  assert.throws(() => read({ prepare: latest.version, count: 1 }), /Refresh Inbox/);
+  const refreshed = inboxPage(history());
+  assert.equal(refreshed.unread, 1);
+  const last = read({ prepare: refreshed.version, count: refreshed.unread });
   assert.equal(last.count, 1);
   read(last);
   assert.equal(inbox(dir).unread, 0);

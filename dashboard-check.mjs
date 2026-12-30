@@ -85,10 +85,16 @@ async function checkConversation(view, width, mode, refresh) {
   assert.deepEqual(times, [...times].sort().reverse());
   assert.equal(await entries.locator('.messageMeta svg').count(), 15);
   const paths = new Set();
-  for (const label of ['Needs input', 'Blocked', 'Automated approval', 'Changes requested', 'Local checks passed']) {
-    const row = entries.filter({ hasText: label }).first();
-    paths.add(await renderedIcon(row.locator('.messageMeta svg')));
+  // The approval headline also mentions local checks. Match standalone results exactly.
+  for (const label of ['Needs input', 'Blocked', 'Automated approval · 2 local checks passed',
+    'Changes requested', 'Local checks passed']) {
+    const rows = entries.filter({ has: view.getByText(label, { exact: true }) });
+    const count = label === 'Local checks passed' ? 2 : 1;
+    assert.equal(await rows.count(), count, label);
+    for (let i = 0; i < count; i++)
+      paths.add(await renderedIcon(rows.nth(i).locator('.messageMeta svg')));
   }
+  assert.equal(paths.size, 5);
   const receipts = entries.getByRole('button', { name: /^Mark read/ });
   assert.equal(await receipts.count(), 10);
   assert.equal(await receipts.locator('svg').count(), 10);

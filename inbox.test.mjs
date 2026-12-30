@@ -257,6 +257,97 @@ test('one interruption consumes one alert across item save, suspension, denial a
   assert.equal(inbox(dir).messages.filter((m) => m.text.includes('stopped')).length, 2);
 });
 
+test('legacy threads show supported roles, outcomes and safe evidence only', async (t) => {
+  const dir = isolated(t);
+  const gh = new LocalQueue(undefined, dir);
+  const report = batch();
+  const task = item();
+  report.items.push(task);
+  task.head = 'a'.repeat(40);
+  await gh.handoff(task, 'Sol', 'IMPLEMENTED', 'Added exact matching.');
+  await gh.handoff(task, 'Astra', 'REQUEST_CHANGES',
+    '[Sol report](local-1) · Passed locally. npm run test, npm run test:ui.\n\nHandle empty results.');
+  await gh.handoff(task, 'Astra', 'APPROVE', 'Private report\n\n/fictional/source');
+  await gh.handoff(task, 'Coordinator', 'BLOCKED', 'Private finding');
+  await gh.handoff(task, 'Sol', 'APPROVE', 'Conflicting attribution');
+  task.head = 'b'.repeat(40);
+  await gh.handoff(task, 'Astra', 'REQUEST_CHANGES',
+    '[Sol report](local-1) · Passed locally. npm run test.\n\nUnrelated revision.');
+  delete task.head;
+  await gh.handoff(task, 'Sol', 'FIXES', 'Raw report\n\nSystem prompt');
+  await gh.handoff(task, 'Astra', 'REQUEST_CHANGES', 'Bearer fictional');
+  for (const h of task.handoffs) h.time = start;
+  task.handoffs.at(-1).head = '/fictional/revision';
+  store(dir, report, true);
+  const page = inboxPage(inbox(dir));
+  const implementation = page.messages.find((m) => m.actor === 'Sol' && m.revision);
+  assert.equal(implementation.revision, 'a'.repeat(40));
+  assert.match(implementation.outcome, /Implementation submitted.*aaaaaaaa/);
+  assert.match(implementation.text, /Added exact matching/);
+  const review = page.messages.find((m) => m.text.includes('Handle empty results.'));
+  assert.equal(review.actor, 'Astra');
+  assert.equal(review.outcome, 'Changes requested · 2 local checks passed');
+  const stale = page.messages.find((m) => m.revision === 'b'.repeat(40));
+  assert.equal(stale.outcome, 'Changes requested');
+  assert.ok(!stale.text.includes('Unrelated revision'));
+  assert.ok(page.messages.some((m) => m.outcome === 'Automated approval'));
+  assert.ok(page.messages.some((m) => m.actor === 'Coordinator' && m.text === 'Blocked'));
+  assert.ok(page.messages.some((m) => !m.actor && m.text === 'Local update'));
+  assert.ok(page.messages.some((m) => m.actor === 'Sol' && !m.revision && m.outcome === 'Revision submitted'));
+  const response = JSON.stringify([page, publicReport(report)]);
+  assert.doesNotMatch(response, /\[Automation\]|local-1|npm run|private finding|Bearer|fictional|system prompt|raw report|conflicting attribution|install/i);
+});
+
+test('confirmed unread snapshot covers legacy archives, excludes arrivals and rejects replay and foreign readers', (t) => {
+  const dir = isolated(t);
+  const other = isolated(t);
+  for (let i = 0; i < 205; i++) {
+    const time = new Date(Date.parse(start) + i * 1000).toISOString();
+    const report = { ...batch(time), finished: time };
+    store(dir, report, true);
+    store(other, report, true);
+  }
+  const history = historyReader(dir);
+  const read = (data) => updateInbox('read', data, dir, history);
+  const box = inboxPage(history());
+  assert.equal(box.messages.length, 200);
+  assert.equal(box.unread, 205);
+  assert.throws(() => read({ prepare: box.version, count: 200 }));
+  assert.throws(() => read({ prepare: 'stale', count: 205 }));
+  assert.throws(() => read({ prepare: box.version, count: 205, ids: [] }));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const expired = read({ prepare: box.version, count: box.unread });
+  now += 120001;
+  assert.throws(() => read(expired));
+  assert.throws(() => read({ selection: expired.selection, count: '205' }));
+  assert.equal(history().unread, 205);
+  const selected = read({ prepare: box.version, count: box.unread });
+  assert.deepEqual(Object.keys(selected).sort(), ['count', 'selection']);
+  assert.ok(JSON.stringify(selected).length < 128);
+  assert.equal(history().unread, 205);
+  assert.throws(() => read({ ...selected, count: 204 }));
+  assert.throws(() => updateInbox('read', selected, other, history));
+  assert.throws(() => updateInbox('read', selected, other, historyReader(other)));
+  const arrival = { ...batch(later), finished: later };
+  store(dir, arrival);
+  // The second dashboard opens a new snapshot and saves one overlapping receipt.
+  updateInbox('read', { ids: [box.messages[0].id] }, dir);
+  assert.equal(history().unread, 205);
+  assert.throws(() => read({ prepare: box.version, count: 205 }));
+  read(selected);
+  assert.throws(() => read(selected));
+  assert.equal(inbox(other).unread, 205);
+  const latest = inbox(dir);
+  assert.equal(latest.unread, 1);
+  assert.equal(latest.messages.find((m) => m.unread).time, later);
+  assert.ok(!latest.messages.at(-1).unread);
+  const last = read({ prepare: latest.version, count: 1 });
+  assert.equal(last.count, 1);
+  read(last);
+  assert.equal(inbox(dir).unread, 0);
+});
+
 test('status and paging reuse unchanged projections and invalidate replaced and damaged records', (t) => {
   const dir = isolated(t);
   let reads = 0;
@@ -917,6 +1008,7 @@ test('removing ready work preserves the reply as history without granting a late
   await submit();
   const saved = inbox(dir).messages.find((m) => m.text.startsWith('Private reply'));
   assert.ok(saved);
+  assert.equal(saved.actor, 'Operator');
   await editQueue(gh, inventory, 'remove', { number: 1 });
   assert.ok(inbox(dir).messages.some((m) => m.id === saved.id));
   await gh.setState(1, 'ready', null);

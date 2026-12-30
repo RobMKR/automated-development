@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { lstatSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fingerprint, fixture, settings, stateDir } from './settings.mjs';
-import { check } from './github.mjs';
+import { check } from './check.mjs';
 import { issueOrder } from './issue-order.mjs';
 import { archiveName, archivePattern, checkpointMessages, identified, validId } from './message-ids.mjs';
 
@@ -18,7 +18,7 @@ const outcomes = new Map([
   ['IMPLEMENTED', 'Implementation report'],
   ['FIXES', 'Revision report'],
   ['REQUEST_CHANGES', 'Review findings'],
-  ['APPROVE', 'Review passed'],
+  ['APPROVE', 'Automated approval'],
   ['BLOCKED', 'Blocked'],
   ['NEEDS_CLARIFICATION', 'Clarification requested'],
   ['NOTE', 'Coordinator update'],
@@ -55,28 +55,67 @@ export function prose(value, max = 480) {
   return value.trim();
 }
 
+// A role is meaningful only for outcomes that the workflow assigns to it.
+const authors = new Map([
+  ['Sol', new Set(['STARTED', 'IMPLEMENTED', 'FIXES', 'BLOCKED'])],
+  ['Astra', new Set(['READY', 'NEEDS_CLARIFICATION', 'REQUEST_CHANGES', 'APPROVE', 'BLOCKED'])],
+  ['Coordinator', new Set(['NOTE', 'BLOCKED'])],
+]);
+
+function handoffFields(view, h) {
+  if (!view.actor) return {};
+  const revision = safeHead(h.head);
+  const fields = { actor: view.actor, revision };
+  if (view.kind === 'APPROVE') fields.outcome = 'Automated approval';
+  if (view.kind === 'REQUEST_CHANGES') fields.outcome = 'Changes requested';
+  if (['IMPLEMENTED', 'FIXES'].includes(view.kind)) {
+    fields.outcome = view.kind === 'FIXES' ? 'Revision submitted' : 'Implementation submitted';
+    if (revision) fields.outcome += ' · ' + revision.slice(0, 8);
+  }
+  if (view.checks) {
+    const unit = view.checks === 1 ? ' local check' : ' local checks';
+    fields.outcome += ' · ' + view.checks + unit + ' passed';
+  }
+  return fields;
+}
+
 export function handoffView(item, h) {
-  if (!h?.local || h.n !== item.number || typeof h.body !== 'string') return;
+  if (h?.local !== true || h.n !== item.number || typeof h.body !== 'string') return;
   if (h.body.length > 16384) return;
   const [header, ...lines] = h.body.split('\n\n');
   const match = /^\[Automation\]\[(Astra|Sol|Coordinator)\]\[([A-Z_]+)\] issue=(\d+)$/.exec(header);
   if (!match || Number(match[3]) !== item.number || !outcomes.has(match[2])) return;
   const kind = match[2];
+  const actor = authors.get(match[1])?.has(kind) ? match[1] : undefined;
+  if (!actor) return { kind, text: kind === 'BLOCKED' ? 'Blocked' : 'Local update' };
   let detail = lines.join('\n\n');
-  if (['REQUEST_CHANGES', 'APPROVE'].includes(kind) && /^\[Sol report\]\(local-\d+\) · Passed locally\. /.test(lines[0]))
-    detail = lines.slice(1).join('\n\n');
+  let checks;
+  if (['REQUEST_CHANGES', 'APPROVE'].includes(kind)) {
+    // Count complete structured local steps without exposing the command list.
+    const evidence = /^\[Sol report\]\(local-([1-9]\d{0,6})\) · Passed locally\. (.+)\.$/.exec(lines[0]);
+    const steps = evidence?.[2].split(', ');
+    const source = evidence && item.handoffs?.[Number(evidence[1]) - 1];
+    if (steps?.length <= 32 && steps.every((step) => /^npm (?:test|run [a-z0-9:_-]+)$/i.test(step)) &&
+        safeHead(h.head) && source?.head === h.head && source.n === item.number && source.local === true &&
+        source.url === 'local-' + evidence[1] && item.handoffs.indexOf(source) < item.handoffs.indexOf(h) &&
+        typeof source.body === 'string' && ['IMPLEMENTED', 'FIXES'].some((status) =>
+          source.body.startsWith('[Automation][Sol][' + status + '] issue=' + item.number + '\n\n'))) {
+      checks = steps.length;
+      detail = lines.slice(1).join('\n\n');
+    }
+  }
   // Only the standalone first question is displayable. The queue key below
   // still commits to every byte of the original handoff, including the tail.
   let summary;
   if (kind === 'BLOCKED' && match[1] === 'Coordinator' && item.reviewGuard?.decision)
-    return { kind, text: architectureReview };
+    return { kind, actor, text: architectureReview };
   if (kind === 'NEEDS_CLARIFICATION') {
     const first = detail.split(/\r?\n/, 1)[0].replace(/^ +| +$/g, '');
     if (first.endsWith('?') && /\p{L}/u.test(first)) summary = prose(first, 499);
   } else if (['REQUEST_CHANGES', 'READY', 'IMPLEMENTED', 'FIXES'].includes(kind)) {
     summary = prose(detail);
   }
-  return { kind, summary, text: outcomes.get(kind) + (summary ? ' · ' + summary : '') };
+  return { kind, actor, checks, summary, text: outcomes.get(kind) + (summary ? ' · ' + summary : '') };
 }
 
 export function questionKey(item) {
@@ -252,6 +291,7 @@ function projectLegacy(report, add) {
       const key = question && item.status === 'needs-input' && item.stage === 'triage' && !item.head &&
         h === item.handoffs.at(-1) && report.binding === fingerprint && questionKey(item);
       push(['handoff', index, digest(h.body)], timestamp(h.time) ? h.time : end, view.text, {
+        ...handoffFields(view, h),
         clarification: question,
         key: key && !item.checkpoint ? key : undefined,
         answerable: !!view.summary,
@@ -332,6 +372,7 @@ function projectIdentified(report, add) {
       const pending = question && item.status === 'needs-input' && item.stage === 'triage' &&
         !item.head && !item.checkpoint && h === item.handoffs.at(-1);
       publish(item, h.messageId, ['handoff', view.kind, safeHead(h.head)], h.time, view.text, {
+        ...handoffFields(view, h),
         clarification: question, key: pending ? questionKey(item) : undefined, answerable: !!view.summary,
       });
     }
@@ -347,7 +388,8 @@ function projectIdentified(report, add) {
 
 function addReply(add, number, reply, title) {
   if (typeof reply.question !== 'string' || !/^[a-f0-9]{64}$/.test(reply.question)) return;
-  const fields = { number, title, time: reply.time, text: 'Private reply · ' + (prose(reply.answer) || 'Saved for triage') };
+  const fields = { actor: 'Operator', number, title, time: reply.time,
+    text: 'Private reply · ' + (prose(reply.answer) || 'Saved for triage') };
   // A reply belongs to the question. Its queue record and the next run can
   // coexist, and neither the next run nor its attempt owns a second message.
   if (reply.messageVersion === 1) emit(add, reply.messageId, ['reply', number, reply.question], fields);
@@ -360,7 +402,8 @@ function addReply(add, number, reply, title) {
 export function historyReader(dir = stateDir, load = read) {
   const cache = new Map();
   let snapshot;
-  return (version) => {
+  const selections = new Map();
+  function history(version) {
     // A page request continues a validated status snapshot. Submission always
     // checks the fresh private checkpoint and queue under the writer lock.
     if (version && snapshot?.version === version) return snapshot;
@@ -422,7 +465,28 @@ export function historyReader(dir = stateDir, load = read) {
     if (!changed && snapshot.receipts === receipts && snapshot.alerts === alerts) return snapshot;
     snapshot = assemble(cache, records, present, alerts, receipts);
     return snapshot;
+  }
+
+  // Keep membership private and specific to this reader. A status poll in
+  // another tab can replace the page snapshot while confirmation is open.
+  history.readAll = (request, target) => {
+    check(target === dir && Number.isSafeInteger(request.count) && request.count > 0,
+      'Invalid selection');
+    const box = history();
+    if (request.prepare !== undefined) {
+      check(request.prepare === box.version && request.count === box.unread, 'Refresh Inbox');
+      const selection = randomUUID();
+      const ids = box.messages.filter((m) => m.unread).map((m) => m.id);
+      if (selections.size >= 8) selections.delete(selections.keys().next().value);
+      selections.set(selection, { ids, expires: Date.now() + 120000 });
+      return { selection, count: ids.length };
+    }
+    const saved = selections.get(request.selection);
+    check(saved && saved.expires > Date.now() && saved.ids.length === request.count, 'Refresh Inbox');
+    selections.delete(request.selection);
+    saveReceipts(dir, box, saved.ids);
   };
+  return history;
 }
 
 export function inbox(dir = stateDir) {
@@ -456,7 +520,9 @@ function assemble(cache, records, seen, alerts, receipts) {
   const entries = [...messages.values()].reverse().sort((a, b) => b.time.localeCompare(a.time));
   const active = new Set();
   const visible = entries.map(({ clarification, key, answerable, ...message }) => {
+    if (message.text === stages.get('claim') || results.has(message.text)) message.actor = 'Coordinator';
     if (clarification) {
+      message.clarification = true;
       const current = queue.get(message.number);
       const pending = current?.state === 'needs-input' && (!current.question || current.question === key);
       message.action = pending && !active.has(message.number);
@@ -492,17 +558,32 @@ export function inboxPage(box, before) {
 }
 
 export function updateInbox(op, data, dir = stateDir, history = historyReader(dir)) {
+  if (op === 'history') {
+    check(typeof data.before === 'string' && /^[a-f0-9]{64}$/.test(data.before), 'Invalid cursor');
+    return { inbox: inboxPage(history(data.version), data.before) };
+  }
   if (op === 'alerts') {
     check(typeof data.enabled === 'boolean', 'Expected a preference');
     write(preference(dir), data.enabled);
     return;
   }
-  check(op === 'read' && Array.isArray(data.ids) && data.ids.length && data.ids.length <= 25,
-    'Expected displayed messages');
-  const known = history().positions;
-  check(new Set(data.ids).size === data.ids.length, 'Unknown message');
-  for (const id of data.ids) check(typeof id === 'string' && known.has(id), 'Unknown message');
-  for (const id of data.ids) write(join(dir, 'read-' + id), true);
+  check(op === 'read' && data && typeof data === 'object' && !Array.isArray(data), 'Expected a read selection');
+  if (Object.hasOwn(data, 'prepare') || Object.hasOwn(data, 'selection')) {
+    check(Object.keys(data).length === 2 && Object.hasOwn(data, 'count'), 'Invalid selection');
+    return history.readAll(data, dir);
+  }
+  check(Array.isArray(data.ids) && data.ids.length && data.ids.length <= 25, 'Expected displayed messages');
+  saveReceipts(dir, history(), data.ids);
+}
+
+function saveReceipts(dir, box, ids) {
+  check(new Set(ids).size === ids.length, 'Unknown message');
+  for (const id of ids) check(typeof id === 'string' && box.positions.has(id), 'Unknown message');
+  // Validate the entire owner-bound set before the first atomic rename.
+  // Concurrent or previously interrupted reads can already have receipts.
+  for (const id of ids) {
+    if (box.messages[box.positions.get(id)].unread) write(join(dir, 'read-' + id), true);
+  }
 }
 
 // Local Activity uses the same allowlists as history. Never spread a checkpoint,

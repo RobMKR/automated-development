@@ -1,13 +1,12 @@
 import { settings } from './settings.mjs';
+import { check } from './check.mjs';
 import { run, ghBin } from './process.mjs';
 import { labels, names, prefix } from './issue-selector.mjs';
 
 export const repo = settings.repo;
 export const web = 'https://github.com/' + repo;
 export const account = settings.account;
-export const check = (ok, message) => {
-  if (!ok) throw Error(message);
-};
+export { check };
 export function cleanReport(text) {
   check(typeof text === 'string' && text.trim() && text.length < 13000, 'Invalid report size');
   check(

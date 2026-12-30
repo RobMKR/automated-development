@@ -13,6 +13,7 @@
     data-repo="{{repo}}"
     data-local-issues="{{localIssues}}"
     data-mode="{{mode}}"
+    data-offline="{{offline}}"
     data-merge="{{merge}}"
     data-slack="{{slack}}"
   >
@@ -23,16 +24,23 @@
             <path d="m4 7 9 9-9 9m12-1h12" /></svg
           >DEV
         </div>
-        <a href="https://github.com/{{repo}}" target="_blank" rel="noreferrer" class="repo"
+        <a {{repoLink}} target="_blank" rel="noreferrer" class="repo"
           >{{owner}} <span>/</span> <b>{{name}}</b> <i data-icon="external"></i
         ></a>
-        <span class="local" id="connection">Connecting</span>
+        <strong class="viewerOnly">Offline viewing</strong>
+        <span class="local" id="connection" role="status">Connecting</span>
         <button id="refresh" title="Refresh GitHub queue" aria-label="Refresh GitHub queue">
           <i data-icon="refresh"></i>
         </button>
       </div>
     </header>
     <main class="wrap">
+      <div class="viewerOnly viewerIntro">
+        <h1>Inbox <small>{{repo}}</small></h1>
+        <p>Local history only. To answer a question, stop this viewer and reopen the profile
+          without <code>--offline</code>. Reading leaves questions pending.</p>
+        <p>Alert preferences apply to future runs. Viewing history is silent.</p>
+      </div>
       <div class="title">
         <h1>Automated Development</h1>
         <div class="actions">
@@ -61,6 +69,7 @@
       </div>
       <div id="runNotice" role="status" hidden></div>
       <div id="message" role="alert" hidden></div>
+      <div id="historyNotice" role="status" hidden></div>
       <div id="offline" role="status" hidden>
         Local dashboard offline. Showing the last snapshot. Reconnecting…
       </div>
@@ -182,9 +191,22 @@
                 aria-label="Search issues and messages" maxlength="120" />
               <button id="threads" aria-pressed="true">Issues</button>
               <button id="batches" aria-pressed="false">Runs</button>
+              <button id="onlyUnread" aria-pressed="false">Unread only</button>
               <label><input type="checkbox" id="alerts" /> macOS alerts</label>
             </div>
-            <p id="mailStatus" role="status"></p>
+            <div class="mailbar mailActions">
+              <p id="mailStatus" role="status"></p>
+              <button id="readAll" disabled>Mark all read…</button>
+            </div>
+            <dialog id="confirmReads" aria-labelledby="readTitle" aria-describedby="readScope">
+              <h3 id="readTitle"></h3>
+              <p id="readScope">All issues and runs in this profile, including earlier pages and
+                messages outside your search. New arrivals stay unread. Questions stay open.</p>
+              <div class="mailbar">
+                <button id="cancelReads" autofocus>Cancel</button>
+                <button id="commitReads">Confirm mark all read</button>
+              </div>
+            </dialog>
             <button id="moreHistory" hidden>Load earlier history</button>
             <div id="threadsList"></div>
             <section id="conversation" hidden>

@@ -59,13 +59,14 @@ const stages = {
 };
 const repo = 'https://github.com/' + document.body.dataset.repo + '/';
 const localIssues = document.body.dataset.localIssues === 'true';
+const viewing = document.body.dataset.offline === 'true';
 if (localIssues) {
   document.querySelector('a.repo').removeAttribute('href');
   $('reserve').min = '30';
 }
 const storageKey = (key) => document.body.dataset.repo + ':' + document.body.dataset.mode + ':' + key;
 let data = {},
-  tab = 'queue',
+  tab = viewing ? 'inbox' : 'queue',
   revision = 0,
   busy = false,
   lastList = '',
@@ -85,7 +86,7 @@ function el(tag, text, cls) {
 }
 function link(label, url) {
   const a = el('a', label);
-  if (!localIssues && url.startsWith(repo)) {
+  if (!viewing && !localIssues && url.startsWith(repo)) {
     a.href = url;
     a.target = '_blank';
     a.rel = 'noreferrer';
@@ -96,17 +97,30 @@ function alertUser(msg) {
   $('message').hidden = !msg;
   $('message').textContent = msg;
 }
+class ConnectionLost extends Error {}
+
 async function api(path, body) {
   const headers = { 'X-Automation': 'dashboard', 'X-Profile': document.body.dataset.binding };
+  headers['X-View'] = viewing ? 'offline' : 'connected';
   const req = { headers, signal: AbortSignal.timeout(125000) };
   if (body) {
     headers['Content-Type'] = 'application/json';
     req.method = 'POST';
     req.body = JSON.stringify(body);
   }
-  const res = await fetch('/api/' + path, req);
-  const json = await res.json();
-  if (!res.ok) throw Error(json.error || 'Request failed');
+  let res, text;
+  try {
+    res = await fetch('/api/' + path, req);
+    text = await res.text();
+  } catch (error) {
+    throw new ConnectionLost(error.message);
+  }
+  const json = JSON.parse(text);
+  if (!res.ok) {
+    const error = Error(json.error || 'Request failed');
+    if (viewing && path === 'history' && res.status === 400) error.code = json.code;
+    throw error;
+  }
   return json;
 }
 // Serialize writes. Keep the picker and settings responsive while GitHub verifies each change.
@@ -161,9 +175,11 @@ function queueEdit(path, body) {
   });
 }
 async function action(path, body = {}) {
+  if (viewing && !['alerts', 'read'].includes(path)) return;
   if (busy) return;
   if (path === 'queue' || path === 'remove') return queueEdit(path, body);
   if (edits.size && path !== 'stop') return;
+  const reading = path === 'read' && $('messages').contains(document.activeElement);
   revision++;
   busy = true;
   if (path === 'alerts') pendingAlerts = body.enabled;
@@ -171,7 +187,17 @@ async function action(path, body = {}) {
   controls();
   list();
   try {
-    await api(path, body);
+    const result = await api(path, body);
+    if (path === 'read' && body.prepare) {
+      const { selection, count } = result;
+      if (!selection || count !== body.count) throw Error('Refresh Inbox and select again.');
+      $('readTitle').textContent = 'Mark ' + count + ' unread ' + (count === 1 ? 'message' : 'messages') + ' read?';
+      $('commitReads').onclick = () => {
+        $('confirmReads').close();
+        action('read', { selection, count });
+      };
+      $('confirmReads').showModal();
+    }
     if (path === 'alerts' && data.inbox) data.inbox.alerts = body.enabled;
     if (path === 'answer') {
       replyDrafts.delete(body.question);
@@ -179,13 +205,18 @@ async function action(path, body = {}) {
     }
     if (path === 'start' || path === 'resume' || path === 'resume-issue') switchTab('log');
   } catch (err) {
-    alertUser(err.message);
+    alertUser(path === 'read' ? 'Read update unconfirmed. Refresh and check the remaining unread count.' : err.message);
   } finally {
     pendingAlerts = undefined;
     busy = false;
     controls();
     list();
     await load();
+    if (document.activeElement === document.body && tab === 'inbox') {
+      if (reading) $('threadTitle').focus();
+      else if (path === 'read' && !body.ids && !$('confirmReads').open)
+        $($('readAll').disabled ? 'onlyUnread' : 'readAll').focus();
+    }
   }
 }
 function queueCounts(issues) {
@@ -237,6 +268,7 @@ function runControls() {
       : '');
 }
 function controls() {
+  if (viewing) return;
   const { live, battery, usage } = data;
   const issues = displayIssues();
   const limits = cfg(),
@@ -903,7 +935,7 @@ function resumeButton(issue) {
   return b;
 }
 
-let thread, batches = false, offset = 0, mailKey, selectedQuestion;
+let thread, batches = false, onlyUnread = false, offset = 0, mailKey, selectedQuestion;
 const mailDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 function openThread(number) {
@@ -934,17 +966,74 @@ $('moreHistory').onclick = () => {
 let pendingAlerts;
 function replaceMailRows(container, rows) {
   const focused = container.contains(document.activeElement) && document.activeElement.dataset.mailKey;
+  const expanded = new Set(Array.from(container.querySelectorAll('details[open]'), (d) => d.dataset.id));
   container.replaceChildren(...rows);
+  for (const d of container.querySelectorAll('details')) d.open = expanded.has(d.dataset.id);
   if (focused) {
     const target = Array.from(container.querySelectorAll('[data-mail-key]'))
       .find((node) => node.dataset.mailKey === focused);
     if (target && !target.disabled) target.focus();
+    else if (document.activeElement === document.body)
+      $(container.id === 'messages' ? 'threadTitle' : 'mailSearch').focus();
   }
 }
 const inboxQuery = () => $('mailSearch').value.toLowerCase().trim();
 function matchesInbox(m, query) {
-  return [m.number && '#' + m.number, m.title, m.text].join(' ').toLowerCase().includes(query);
+  return (!onlyUnread || m.unread) &&
+    [m.number && '#' + m.number, m.title, m.actor, m.outcome, m.text].join(' ').toLowerCase().includes(query);
 }
+function messageRow(m, writable) {
+  const row = el('article');
+  const time = el('time', mailDate.format(new Date(m.time)));
+  time.dateTime = m.time;
+  const meta = el('div', '', 'messageMeta');
+  if (m.actor) meta.append(el('b', m.actor));
+  meta.append(time);
+  if (m.action) meta.append(el('strong', 'Needs input'));
+
+  const body = el('div');
+  const [label, ...parts] = m.text.split(' · ');
+  const headline = m.outcome || label;
+  const tone = m.action || m.clarification ? 'question'
+    : /blocked|failed|stopped|Architecture review/i.test(label) ? 'blocked'
+    : headline.startsWith('Automated approval') ? 'approved'
+    : label === 'Local checks passed' ? 'passed'
+    : m.outcome?.startsWith('Changes requested') || /review/i.test(label) ? 'review' : 'update';
+  row.className = tone;
+  const icon = el('span', { question: '?', blocked: '!', approved: '◆', passed: '✓', review: '◇', update: '·' }[tone]);
+  icon.setAttribute('aria-hidden', 'true');
+  meta.prepend(icon);
+  row.append(meta, body);
+  const detail = parts.join(' · ');
+  const supporting = detail.length > 112 || (detail && /^(Reviewed locally|Human review required)$/.test(label));
+  const summary = el('p', headline);
+  if (detail && !supporting) summary.append(document.createTextNode(' · ' + detail));
+  body.append(summary);
+  if (tone === 'approved') body.append(el('small', 'Installation requires human approval.'));
+  if (m.revision || supporting) {
+    const details = el('details');
+    details.dataset.id = m.id;
+    const toggle = el('summary', m.revision ? 'Full revision' : 'Show details');
+    toggle.dataset.mailKey = 'details-' + m.id;
+    toggle.dataset.messageId = m.id;
+    details.append(toggle);
+    if (supporting) details.append(el('p', detail));
+    if (m.revision) details.append(el('code', m.revision));
+    body.append(details);
+  }
+  if (m.unread) {
+    const read = button('✓', () => action('read', { ids: [m.id] }));
+    read.className = 'receipt';
+    read.title = 'Unread · Mark read';
+    read.setAttribute('aria-label', 'Mark read · ' + headline + ' · ' + time.textContent);
+    read.dataset.mailKey = 'read-' + m.id;
+    read.dataset.messageId = m.id;
+    read.disabled = !writable;
+    row.append(read);
+  }
+  return row;
+}
+
 function renderInbox(keepPosition = true) {
   const box = data.inbox;
   $('inbox').hidden = !box;
@@ -964,16 +1053,23 @@ function renderInbox(keepPosition = true) {
   const query = inboxQuery();
   const active = box.messages.filter((m) => m.action);
   const writable = connected && !busy && !edits.size;
+  $('readAll').disabled = !writable || !unread || !box.version;
+  $('readAll').textContent = 'Mark all read (' + unread + ')…';
+  $('readAll').onclick = () => action('read', { prepare: box.version, count: unread });
+  $('commitReads').disabled = !writable;
+  $('onlyUnread').setAttribute('aria-pressed', String(onlyUnread));
   const idle = writable && !data.live && data.control?.mode === 'idle';
   // A pagination cursor can change on a heartbeat without changing any row.
-  const key = JSON.stringify([box.messages, unread, box.pending, thread, batches, query, offset, connected, writable, idle]);
+  const key = JSON.stringify([box.messages, unread, box.pending, thread, batches, query, onlyUnread, offset, connected, writable, idle]);
   if (mailKey === key) return;
   mailKey = key;
   $('mailStatus').textContent = unread + ' unread · ' + (box.pending ?? active.length) + ' need input' +
-    (connected ? '' : ' · Offline');
+    (connected ? '' : viewing ? ' · Localhost disconnected' : ' · Offline');
   $('threadsList').hidden = !!thread || batches;
   $('conversation').hidden = !$('threadsList').hidden;
   const matches = (m) => matchesInbox(m, query);
+  const emptyMatch = box.more ? 'No matches in loaded history. Load earlier history to keep looking.'
+    : onlyUnread && !unread ? 'All caught up. Turn off Unread only to see read questions.' : '';
   const groups = new Map();
   for (const m of box.messages) {
     if (!m.number) continue;
@@ -992,14 +1088,19 @@ function renderInbox(keepPosition = true) {
         (count ? ' · ' + count + ' unread' : '') + (group.some((m) => m.action) ? ' · Needs input' : '')));
       rows.push(row);
     }
-    replaceMailRows($('threadsList'), rows.length ? rows : [el('p', 'No matching issues')]);
+    const empty = emptyMatch || (viewing && !box.messages.length && !query
+      ? 'No saved messages yet. History will appear here after a local run.'
+      : 'No matching issues');
+    replaceMailRows($('threadsList'), rows.length ? rows : [el('p', empty)]);
     return;
   }
   const history = batches
     ? box.messages.filter((m) => !m.number && matches(m))
     : (groups.get(thread) || []).filter(matches);
   $('backMail').hidden = batches;
-  $('threadTitle').textContent = batches ? 'Run summaries' : history.length ? caption(history[0]) : 'Issue unavailable';
+  const issue = groups.get(thread)?.[0];
+  $('threadTitle').textContent = batches ? 'Run summaries' : issue ? caption(issue) : 'Issue unavailable';
+  if (offset && offset >= history.length) offset = Math.max(0, Math.floor((history.length - 1) / 20) * 20);
   const openQuestion = keepPosition && selectedQuestion?.key;
   const focusedId = keepPosition && document.activeElement?.dataset.messageId;
   if (focusedId || openQuestion) {
@@ -1010,22 +1111,7 @@ function renderInbox(keepPosition = true) {
     }
   }
   const displayed = history.slice(offset, offset + 20);
-  const rows = displayed.map((m) => {
-    const row = el('article');
-    const time = el('time', mailDate.format(new Date(m.time)));
-    time.dateTime = m.time;
-    row.append(time);
-    if (m.action) row.append(el('strong', 'Needs input'));
-    row.append(el('p', m.text));
-    if (m.unread) {
-      const read = button('Mark read', () => action('read', { ids: [m.id] }));
-      read.dataset.mailKey = 'read-' + m.id;
-      read.dataset.messageId = m.id;
-      read.disabled = !writable;
-      row.append(read);
-    }
-    return row;
-  });
+  const rows = displayed.map((m) => messageRow(m, writable));
   const ids = displayed.filter((m) => m.unread).map((m) => m.id);
   if (ids.length) {
     const read = button('Mark displayed read', () => action('read', { ids }));
@@ -1038,15 +1124,16 @@ function renderInbox(keepPosition = true) {
     newest.dataset.mailKey = 'newest';
     rows.unshift(newest);
   }
-  replaceMailRows($('messages'), rows.length ? rows : [el('p', 'No matching messages')]);
+  replaceMailRows($('messages'), rows.length ? rows : [el('p', emptyMatch || 'No matching messages')]);
   $('older').hidden = offset + displayed.length >= history.length;
   const question = displayed.find((m) => m.question) ||
-    (openQuestion && history.find((m) => m.question === openQuestion));
+    (openQuestion && groups.get(thread)?.find((m) => m.question === openQuestion));
   // Keep the selection through partial refreshes only. A saved reply on a
   // different page must not override explicit navigation through the thread.
   if (question) selectedQuestion = { key: question.question, messageId: question.id };
   else if (!keepPosition || !box.more || box.messages.some((m) => m.id === selectedQuestion?.messageId))
     selectedQuestion = undefined;
+  if (viewing) return;
   $('reply').hidden = !question;
   if ($('reply').dataset.key !== question?.question) {
     const saved = replyDrafts.get(question?.question);
@@ -1058,6 +1145,12 @@ function renderInbox(keepPosition = true) {
   $('submitReply').disabled = !idle;
   $('answer').disabled = !idle;
 }
+$('onlyUnread').onclick = () => {
+  onlyUnread = !onlyUnread;
+  offset = 0;
+  renderInbox();
+};
+$('cancelReads').onclick = () => $('confirmReads').close();
 $('mailSearch').oninput = () => openThread();
 $('backMail').onclick = () => openThread();
 $('threads').onclick = () => {
@@ -1083,6 +1176,7 @@ $('reply').onsubmit = (event) => {
 };
 
 function list() {
+  if (viewing) return renderInbox();
   renderInbox();
   const { live, report: r } = data,
     issues = displayIssues();
@@ -1219,7 +1313,7 @@ const sortNames = {
 };
 let queueOrder = defaultOrder;
 try {
-  queueOrder = issueOrder(localStorage.getItem(storageKey('order')) || defaultOrder);
+  if (!viewing) queueOrder = issueOrder(localStorage.getItem(storageKey('order')) || defaultOrder);
 } catch {}
 const activeOrder = () => (data.live ? data.report?.config?.order || defaultOrder : queueOrder);
 const pickerOrder = () => $('primarySort').value + ',' + $('secondarySort').value;
@@ -1353,7 +1447,7 @@ function missingInboxSelection(messages) {
     (mailKey?.startsWith('issue-') && !messages.some((m) => 'issue-' + m.number === mailKey && matchesInbox(m, query)));
 }
 
-export async function load() {
+export async function load(retryHistory = true) {
   if (busy || edits.size) return;
   const id = ++revision;
   clearTimeout(timer);
@@ -1392,23 +1486,38 @@ export async function load() {
     }
     data = snapshot;
     snapshotAt = Date.now();
+    $('historyNotice').hidden = true;
     $('offline').hidden = true;
     document.body.classList.remove('offline');
     connected = true;
     $('connection').textContent = 'Localhost:' + location.port;
     $('connection').className = 'local on';
-    render();
-  } catch {
+    if (viewing) renderInbox();
+    else render();
+  } catch (error) {
     if (id !== revision) return;
+    if (viewing && !(error instanceof ConnectionLost)) {
+      // Another tab can replace the snapshot mid-page. Discard every partial
+      // page and retry once without touching the rendered selection or focus.
+      const stale = error.code === 'stale-history';
+      if (stale && retryHistory) return load(false);
+      $('historyNotice').textContent = stale
+        ? 'History changed again. Keeping your place and retrying automatically.'
+        : 'Could not refresh the local Inbox. Retrying automatically. Reload if this continues.';
+      $('historyNotice').hidden = false;
+      $('moreHistory').disabled = !connected;
+      return;
+    }
+    $('historyNotice').hidden = true;
     connected = false;
     $('offline').hidden = false;
     document.body.classList.add('offline');
     $('state').textContent = 'Offline';
     $('state').classList.remove('live');
     focusKey = '';
-    $('connection').textContent = 'Offline';
+    $('connection').textContent = viewing ? 'Localhost disconnected' : 'Offline';
     $('connection').className = 'local';
-    tick();
+    if (!viewing) tick();
     list();
     controls();
   } finally {
@@ -1449,10 +1558,17 @@ $('add').onclick = () => {
 $('close').onclick = () => $('picker').close();
 $('search').oninput = choices;
 for (const t of ['queue', 'log', 'attention', 'inbox']) $(t).onclick = () => switchTab(t);
-try {
-  setForm(JSON.parse(localStorage.getItem(storageKey('run')) || '{}'));
-} catch {}
-setInterval(tick, 1000);
-controls();
-list();
+if (viewing) {
+  document.title = 'Offline Inbox · ' + document.body.dataset.repo;
+  $('inbox').setAttribute('aria-pressed', 'true');
+  $('offline').textContent = 'Lost connection to the local Inbox. Reconnecting…';
+  $('answer').disabled = $('submitReply').disabled = true;
+} else {
+  try {
+    setForm(JSON.parse(localStorage.getItem(storageKey('run')) || '{}'));
+  } catch {}
+  setInterval(tick, 1000);
+  controls();
+  list();
+}
 load();

@@ -212,19 +212,26 @@ test('a selection cannot claim a replacement owner or consume a concurrent arriv
   assert.equal(history().unread, 2);
   const selected = history().messages.find((m) => m.text === 'Local checks passed');
   const valid = history().messages.find((m) => m.text === 'Running local checks');
+  const snapshot = inboxPage(history());
+  const confirm = updateInbox('read', { prepare: snapshot.version, count: 2 }, dir, history);
   const old = structuredClone(report);
   report.events.at(-1).resultId = crypto.randomUUID();
   save();
+  assert.throws(() => updateInbox('read', confirm, dir, history), /Unknown message/);
+  assert.ok(history().messages[history().positions.get(valid.id)].unread);
   for (const ids of [[valid.id, selected.id], [valid.id, valid.id], [valid.id, '../latest.json']])
     assert.throws(() => updateInbox('read', { ids }, dir, history), /Unknown message/);
   assert.equal(history().unread, 2);
   // Two valid copies disagree on the owner of a source. Neither copy
   // can authorize a single or a bulk read.
   put(dir, old, archiveName(old));
+  const beforeConflict = history();
+  const conflicting = updateInbox('read', { prepare: beforeConflict.version, count: beforeConflict.unread }, dir, history);
   const moved = structuredClone(report);
   moved.items[0].attemptId = crypto.randomUUID();
   for (const e of moved.events) e.attemptId = moved.items[0].attemptId;
   put(dir, moved);
+  assert.throws(() => updateInbox('read', conflicting, dir, history), /Unknown message/);
   assert.throws(() => updateInbox('read', { ids: [valid.id] }, dir, history), /Unknown message/);
   assert.ok(!history().positions.has(first.id));
   rmSync(join(dir, archiveName(old)));

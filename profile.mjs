@@ -1,8 +1,7 @@
 import { dirname, join, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { existsSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { run, ghBin } from './process.mjs';
 
 export const directory = join(import.meta.dirname, '.profiles');
 const assert = (value, why) => {
@@ -45,21 +44,25 @@ function validateSelf(p) {
 // Only the offline bootstrap provisions targets in the private profile directory.
 // A linked worktree would still share refs and configuration with the running tool.
 export function checkSelfCheckout(profile, p) {
-  if (!p.selfDevelopment) {
-    assert(!resolve(p.checkout).startsWith(directory + '/'), 'Reserved self-development checkout');
-    return;
-  }
-  validateSelf(p);
-  const root = join(directory, profile, 'checkout');
+  checkCheckoutPath(profile, p);
+  if (!p.selfDevelopment) return;
+  const root = p.checkout;
   assert(
-    p.checkout === root &&
-      realpathSync(root) === root &&
+    realpathSync(root) === root &&
       !existsSync(join(root, '.git', 'commondir')) &&
       !existsSync(join(root, '.git', 'objects', 'info', 'alternates')) &&
       realpathSync(join(root, '.git')) === join(root, '.git') &&
       realpathSync(join(root, '.git', 'objects')) === join(root, '.git', 'objects'),
     'Expected the independent self-development clone',
   );
+}
+function checkCheckoutPath(profile, p) {
+  if (!p.selfDevelopment) {
+    assert(!resolve(p.checkout).startsWith(directory + '/'), 'Reserved self-development checkout');
+    return;
+  }
+  validateSelf(p);
+  assert(p.checkout === join(directory, profile, 'checkout'), 'Expected the independent self-development clone');
 }
 export function validate(p) {
   repository(p.repo);
@@ -124,6 +127,7 @@ export function realRemote(url, repo) {
   ].includes(url);
 }
 export async function checkOrigin(root, repo) {
+  const { run } = await import('./process.mjs');
   const git = (...args) => run('git', args, { cwd: root });
   assert((await git('rev-parse', '--show-toplevel')) === root, 'Expected the checkout root');
   for (const flags of [[], ['--push']])
@@ -161,6 +165,7 @@ export async function setup(args) {
     checks: args.checks?.split(','),
   });
   await checkOrigin(root, repo);
+  const { run, ghBin } = await import('./process.mjs');
   const gh = async (path) => JSON.parse(await run(ghBin, ['api', '--hostname', 'github.com', path]));
   const [user, r] = await Promise.all([gh('user'), gh('repos/' + repo)]);
   assert(
@@ -217,4 +222,20 @@ export function loadProfile(name) {
   const p = validate(JSON.parse(readFileSync(location(name), 'utf8')));
   checkSelfCheckout(name, p);
   return p;
+}
+
+export function offlineProfile(name) {
+  try {
+    const file = location(name);
+    assert(lstatSync(directory).isDirectory() && lstatSync(file).isFile(), 'Invalid profile file');
+    const p = validate(JSON.parse(readFileSync(file, 'utf8')));
+    assert(p.delivery === 'local' && !p.slack && !p.merge && !p.publicDelivery, 'Unsupported delivery');
+    assert(typeof p.repo === 'string' && !p.checkout.includes('\0'), 'Invalid target');
+    if (!p.localIssues)
+      assert(typeof p.account === 'string' && typeof p.node === 'string', 'Invalid identity');
+    checkCheckoutPath(name, p);
+    return p;
+  } catch {
+    throw Error('Expected a configured local delivery profile without Slack.');
+  }
 }

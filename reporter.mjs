@@ -16,11 +16,12 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { constants, openSync, closeSync, fstatSync } from 'node:fs';
 import { parseEnv } from 'node:util';
-import { createRequire } from 'node:module';
+import { claimWriter } from './writer.mjs';
 import { check, web } from './github.mjs';
 import { controlStatus, intentFile, protocol } from './run-controls.mjs';
 import { threadMessage } from './slack-threads.mjs';
 
+export { claimWriter };
 export const home = stateDir;
 const envFile = join(home, '.env');
 const envHint = envFile;
@@ -94,17 +95,6 @@ export function requestControl(action, id) {
 }
 // SQLite releases the exclusive lock even on a crash. Keep the PID marker for
 // controls and compatibility with existing dashboard processes.
-export function claimWriter(dir) {
-  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
-  const db = new DatabaseSync(join(dir, 'writer.sqlite'));
-  try {
-    db.exec('BEGIN EXCLUSIVE');
-    return () => db.close();
-  } catch (error) {
-    db.close();
-    throw Error('Unable to acquire the exclusive runner lock', { cause: error });
-  }
-}
 export function acquire(control, current = () => undefined) {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const unlock = claimWriter(home);

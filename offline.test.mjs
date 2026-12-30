@@ -158,7 +158,11 @@ test('file profile opens only filtered Inbox history and rejects every run, queu
   });
   paused.suspended = 'paused';
   save(latest, paused);
-  save(queue, { number: 1, state: 'needs-input', body: 'private detail' });
+  // Bind the queue to the exact handoff so the denied answer carries a valid question key.
+  const item = paused.items[0];
+  const key = hash([binding, item.number, item.question, item.handoffs.at(-1)]);
+  const pending = { number: 1, state: 'needs-input', body: 'private detail', question: key };
+  save(queue, pending);
   save(join(dir, 'alerts-' + binding + '.json'), true);
   const other = { ...f.profile, checkout: join(f.options.cwd, '.profiles', 'other', 'checkout') };
   const foreignBinding = hash(other);
@@ -189,6 +193,7 @@ test('file profile opens only filtered Inbox history and rejects every run, queu
   assert.ok(question?.unread);
   assert.match(question.text, /Which color should we use\?/);
   assert.match(question.question, /^[a-f0-9]{64}$/);
+  assert.equal(question.question, key);
   assert.equal((await post('answer', {
     number: 1, question: question.question, answer: 'Use blue.',
   })).status, 404);
@@ -225,7 +230,7 @@ test('file profile opens only filtered Inbox history and rejects every run, queu
   assert.equal(restored.unread, box.unread - 1);
   assert.equal(restored.alerts, false);
   assert.equal(restored.messages.find((m) => m.action).id, question.id);
-  assert.equal(readFileSync(queue, 'utf8'), JSON.stringify({ number: 1, state: 'needs-input', body: 'private detail' }));
+  assert.equal(readFileSync(queue, 'utf8'), JSON.stringify(pending));
   assert.equal(readFileSync(latest, 'utf8'), JSON.stringify(paused));
   assert.deepEqual(readdirSync(dir).sort(), [...before, 'read-' + question.id, 'writer.sqlite'].sort());
   assert.ok(!existsSync(f.profile.checkout));

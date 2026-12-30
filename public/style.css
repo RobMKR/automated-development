@@ -1819,7 +1819,7 @@ nav:has(#inbox:not([hidden])) {
   gap: 2px 8px;
   font-size: 13px;
 }
-.messageMeta span, .messageMeta b, #mail .messageMeta strong {
+.messageMeta i, .messageMeta b, #mail .messageMeta strong {
   color: var(--accent);
 }
 #messages article > div {

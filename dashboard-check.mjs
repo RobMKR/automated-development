@@ -38,10 +38,10 @@ function fictionalThread(example) {
     ['Coordinator', 'Human review required · ' + 'b'.repeat(40)],
     ['Astra', 'Review passed', { outcome: 'Automated approval · 2 local checks passed' }],
     ['Coordinator', 'Local checks passed'],
-    ['Sol', 'Revision report · Covered empty searches.', { revision: 'b'.repeat(40), outcome: 'Revision submitted' }],
-    ['Astra', 'Review findings · Cover empty searches.', { outcome: 'Changes requested' }],
+    ['Sol', 'Revision report', { revision: 'b'.repeat(40), outcome: 'Revision submitted · bbbbbbbb' }],
+    ['Astra', 'Review findings', { outcome: 'Changes requested' }],
     ['Coordinator', 'Local checks passed'],
-    ['Sol', 'Implementation report · Added the search filter.', {
+    ['Sol', 'Implementation report', {
       revision: 'a'.repeat(40), outcome: 'Implementation submitted · aaaaaaaa',
     }],
     ['Sol', 'Implementation started'],
@@ -58,6 +58,20 @@ function fictionalThread(example) {
   }));
 }
 
+async function renderedIcon(icon) {
+  await icon.waitFor({ state: 'visible' });
+  return icon.evaluate((svg) => {
+    const path = svg.querySelector('path');
+    const style = getComputedStyle(path);
+    const bounds = path.getBoundingClientRect();
+    if (svg.getAttribute('aria-hidden') !== 'true' || style.visibility !== 'visible' ||
+        style.stroke === 'none' || style.stroke === 'rgba(0, 0, 0, 0)' || !parseFloat(style.strokeWidth) ||
+        bounds.width < 4 || bounds.height < 4 || !path.getTotalLength())
+      throw Error('Missing or invisible conversation icon');
+    return path.getAttribute('d');
+  });
+}
+
 async function checkConversation(view, width, mode, refresh) {
   const entries = view.locator('#messages article');
   assert.equal(await entries.count(), 15);
@@ -69,6 +83,18 @@ async function checkConversation(view, width, mode, refresh) {
     assert.ok(text.includes(label), label);
   const times = await entries.locator('time').evaluateAll((nodes) => nodes.map((n) => n.dateTime));
   assert.deepEqual(times, [...times].sort().reverse());
+  assert.equal(await entries.locator('.messageMeta svg').count(), 15);
+  const paths = new Set();
+  for (const label of ['Needs input', 'Blocked', 'Automated approval', 'Changes requested', 'Local checks passed']) {
+    const row = entries.filter({ hasText: label }).first();
+    paths.add(await renderedIcon(row.locator('.messageMeta svg')));
+  }
+  const receipts = entries.getByRole('button', { name: /^Mark read/ });
+  assert.equal(await receipts.count(), 10);
+  assert.equal(await receipts.locator('svg').count(), 10);
+  await receipts.first().focus();
+  paths.add(await renderedIcon(receipts.first().locator('svg')));
+  assert.equal(paths.size, 6);
   assert.equal(await view.locator('#messages details[open]').count(), 0);
   assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await view.locator('#threadTitle').focus();
@@ -85,6 +111,18 @@ async function checkConversation(view, width, mode, refresh) {
   assert.equal(await entries.count(), 10);
   await view.locator('#onlyUnread').press('Space');
   assert.equal(await entries.count(), 15);
+  for (const key of ['Escape', 'Enter']) {
+    await view.locator('#readAll').press('Enter');
+    await view.waitForSelector('#cancelReads:focus');
+    await refresh();
+    assert.ok(await view.isEnabled('#readAll'));
+    assert.ok(await view.isVisible('#confirmReads'));
+    assert.ok(await view.locator('#cancelReads').evaluate((button) => button === document.activeElement));
+    await view.keyboard.press(key);
+    await view.waitForSelector('#readAll:enabled:focus');
+    assert.ok(await view.isHidden('#confirmReads'));
+    assert.equal(await entries.locator('.receipt').count(), 10);
+  }
 }
 let delayNextRead = false,
   failWrite = false;
@@ -1044,6 +1082,7 @@ try {
   assert.match(await page.textContent('#readTitle'), new RegExp(String(count)));
   assert.match(await page.textContent('#readScope'), /All issues and runs/);
   await page.keyboard.press('Escape');
+  await page.waitForSelector('#readAll:enabled:focus');
   assert.ok(state.inbox.messages.every((m, index) => index < 15 || m.unread));
   assert.equal(state.inbox.messages.filter((m) => m.unread).length, count);
   await page.click('#readAll');
@@ -1085,6 +1124,11 @@ try {
         }
         if (body.version !== box.version) throw new StaleHistory();
         return { inbox: inboxPage(box, body.before) };
+      }
+      if (op === 'read' && body.prepare) {
+        assert.deepEqual(body, { prepare: box.version, count: box.messages.filter((m) => m.unread).length });
+        seen.push('prepare');
+        return { selection: 'fictional', count: body.count };
       }
       seen.push(op);
       if (op === 'read') {
@@ -1248,9 +1292,22 @@ try {
     await poll();
     await view.locator('#threadsList button').press('Enter');
     await checkConversation(view, width, 'offline', poll);
+    // Another viewer can exhaust the selection while this dialog is open.
+    await view.locator('#readAll').press('Enter');
+    await view.waitForSelector('#cancelReads:focus');
+    for (const entry of box.messages) entry.unread = false;
+    box.version = 'another-viewer-read';
+    await poll();
+    assert.ok(await view.isDisabled('#readAll'));
+    await view.keyboard.press('Escape');
+    await view.waitForSelector('#onlyUnread:enabled:focus');
     await view.close();
   }
-  assert.deepEqual(seen, ['read', 'alerts', 'read', 'alerts', 'read', 'alerts']);
+  assert.deepEqual(seen, [
+    'read', 'alerts', 'prepare', 'prepare', 'prepare',
+    'read', 'alerts', 'prepare', 'prepare', 'prepare',
+    'read', 'alerts', 'prepare', 'prepare', 'prepare',
+  ]);
   assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
   console.log('Captured desktop and phone dashboard screenshots with fictional history.');

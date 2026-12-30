@@ -1,5 +1,9 @@
 import { compareIssues, defaultOrder, issueOrder, queueLayout, reconcileOrder } from '/issue-order.mjs';
 const icons = {
+  question: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 9a3 3 0 1 1 5 2l-2 2v1M12 17v.2',
+  blocked: 'M12 3L2 21h20zM12 9v5M12 17v.2',
+  approved: 'M12 2l8 3v6c0 5-3 8-8 11-5-3-8-6-8-11V5zM8 11l3 3 5-6',
+  receipt: 'M4 12l5 5L20 6',
   stack: 'M3 6h18v4H3zM3 14h18v4H3z',
   bolt: 'M14 2L4 14h7l-1 8 10-13h-7z',
   terminal: 'M4 6l6 6-6 6m9 0h7',
@@ -22,11 +26,17 @@ const icons = {
   stop: 'M5 5h14v14H5z',
   close: 'M5 5l14 14M19 5L5 19',
 };
-for (const icon of document.querySelectorAll('i')) {
+function drawIcon(icon, name) {
   icon.innerHTML =
     '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="' +
-    icons[icon.dataset.icon] +
+    icons[name] +
     '"/></svg>';
+}
+for (const icon of document.querySelectorAll('i')) drawIcon(icon, icon.dataset.icon);
+function mailIcon(name) {
+  const icon = el('i');
+  drawIcon(icon, name);
+  return icon;
 }
 const $ = (id) => document.getElementById(id);
 const keys = {
@@ -214,8 +224,7 @@ async function action(path, body = {}) {
     await load();
     if (document.activeElement === document.body && tab === 'inbox') {
       if (reading) $('threadTitle').focus();
-      else if (path === 'read' && !body.ids && !$('confirmReads').open)
-        $($('readAll').disabled ? 'onlyUnread' : 'readAll').focus();
+      else if (path === 'read' && !body.ids && !$('confirmReads').open) focusReadControl();
     }
   }
 }
@@ -1000,9 +1009,7 @@ function messageRow(m, writable) {
     : label === 'Local checks passed' ? 'passed'
     : m.outcome?.startsWith('Changes requested') || /review/i.test(label) ? 'review' : 'update';
   row.className = tone;
-  const icon = el('span', { question: '?', blocked: '!', approved: '◆', passed: '✓', review: '◇', update: '·' }[tone]);
-  icon.setAttribute('aria-hidden', 'true');
-  meta.prepend(icon);
+  meta.prepend(mailIcon({ passed: 'test', update: 'terminal' }[tone] || tone));
   row.append(meta, body);
   const detail = parts.join(' · ');
   const supporting = detail.length > 112 || (detail && /^(Reviewed locally|Human review required)$/.test(label));
@@ -1022,7 +1029,8 @@ function messageRow(m, writable) {
     body.append(details);
   }
   if (m.unread) {
-    const read = button('✓', () => action('read', { ids: [m.id] }));
+    const read = button('', () => action('read', { ids: [m.id] }));
+    read.append(mailIcon('receipt'));
     read.className = 'receipt';
     read.title = 'Unread · Mark read';
     read.setAttribute('aria-label', 'Mark read · ' + headline + ' · ' + time.textContent);
@@ -1149,6 +1157,12 @@ $('onlyUnread').onclick = () => {
   onlyUnread = !onlyUnread;
   offset = 0;
   renderInbox();
+};
+function focusReadControl() {
+  $($('readAll').disabled ? 'onlyUnread' : 'readAll').focus();
+}
+$('confirmReads').onclose = () => {
+  if (tab === 'inbox' && !$('confirmReads').open) focusReadControl();
 };
 $('cancelReads').onclick = () => $('confirmReads').close();
 $('mailSearch').oninput = () => openThread();

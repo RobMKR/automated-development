@@ -48,10 +48,10 @@ export function prose(value, max = 480) {
   if (!/^[\p{L}\p{M}\p{N} .,?!#'’“”"()–—-]+$/u.test(value)) return;
   // Short HTTP Basic values can consist entirely of permitted letters and digits.
   if (/\bbasic +[a-z0-9]{4,}\b/i.test(value)) return;
-  if (/\b(?:pass[ -]?(?:codes?|words?|keys?)|otp|totp|hotp|mfa|2fa|pin(?:s|[ -]?codes?)?|cvv|cvc|seed phrase|recovery phrase)\b/i.test(value)) return;
+  if (/\b(?:pass[ –—-]*(?:codes?|words?|keys?|phrases?)|otp|totp|hotp|mfa|2fa|pin(?:s|[ -]?codes?)?|cvv|cvc|(?:seed|recovery)[ –—-]*phrases?)\b/i.test(value)) return;
   if (/\b(?:one[ -]?time|verification|login|security|access|recovery|backup|auth(?:entication)?|reset|confirmation|sms|sign[ -]?in)[ -]?(?:codes?|pins?|passwords?)\b/i.test(value)) return;
   if (/\b(?:code|otp|pin|passcode)[ -]*(?:is[ -]*)?#?\d{4,8}\b/i.test(value)) return;
-  if (/\b(?:password|passphrase|pwd|bearer|auth(?:orization)?|credentials?|cookie|secret\w*|tokens?|api[ -]?key|private key|access key|prompt\w*|instructions?|system|developer|stdout|stderr|logs?|trace\w*|exception|stack|failure tail|output|command|environment|ignore previous|BEGIN|error|failed|debug|npm|sudo|ssh|curl)\b|[a-z0-9]{24}|\d{10}|\b(?:gh[pousr]|sk|xox\w|AKIA)[-\w]{4}|\w+\.\w{2,}\b/i.test(value)) return;
+  if (/\b(?:pwd|bearer|auth(?:orization)?|credentials?|cookie|secret\w*|tokens?|(?:api|private|access)[ –—-]*keys?|prompt\w*|instructions?|system|developer|stdout|stderr|logs?|trace\w*|exception|stack|failure tail|output|command|environment|ignore previous|BEGIN|error|failed|debug|npm|sudo|ssh|curl)\b|[a-z0-9]{24}|\d{10}|\b(?:gh[pousr]|sk|xox\w|AKIA)[-\w]{4}|\w+\.\w{2,}\b/i.test(value)) return;
   return value.trim();
 }
 
@@ -82,17 +82,18 @@ function handoffFields(view, h) {
 export function handoffView(item, h) {
   if (h?.local !== true || h.n !== item.number || typeof h.body !== 'string') return;
   if (h.body.length > 16384) return;
-  const [header, ...lines] = h.body.split('\n\n');
+  const [header, firstParagraph] = h.body.split('\n\n', 2);
   const match = /^\[Automation\]\[(Astra|Sol|Coordinator)\]\[([A-Z_]+)\] issue=(\d+)$/.exec(header);
   if (!match || Number(match[3]) !== item.number || !outcomes.has(match[2])) return;
   const kind = match[2];
   const actor = authors.get(match[1])?.has(kind) ? match[1] : undefined;
   if (!actor) return { kind, text: kind === 'BLOCKED' ? 'Blocked' : 'Local update' };
-  let detail = lines.join('\n\n');
+  // Report prose is private even when it looks like an ordinary sentence.
+  // Project only the outcome, validated revision and linked check count.
   let checks;
   if (['REQUEST_CHANGES', 'APPROVE'].includes(kind)) {
     // Count complete structured local steps without exposing the command list.
-    const evidence = /^\[Sol report\]\(local-([1-9]\d{0,6})\) · Passed locally\. (.+)\.$/.exec(lines[0]);
+    const evidence = /^\[Sol report\]\(local-([1-9]\d{0,6})\) · Passed locally\. (.+)\.$/.exec(firstParagraph);
     const steps = evidence?.[2].split(', ');
     const source = evidence && item.handoffs?.[Number(evidence[1]) - 1];
     if (steps?.length <= 32 && steps.every((step) => /^npm (?:test|run [a-z0-9:_-]+)$/i.test(step)) &&
@@ -101,7 +102,6 @@ export function handoffView(item, h) {
         typeof source.body === 'string' && ['IMPLEMENTED', 'FIXES'].some((status) =>
           source.body.startsWith('[Automation][Sol][' + status + '] issue=' + item.number + '\n\n'))) {
       checks = steps.length;
-      detail = lines.slice(1).join('\n\n');
     }
   }
   // Only the standalone first question is displayable. The queue key below
@@ -109,11 +109,9 @@ export function handoffView(item, h) {
   let summary;
   if (kind === 'BLOCKED' && match[1] === 'Coordinator' && item.reviewGuard?.decision)
     return { kind, actor, text: architectureReview };
-  if (kind === 'NEEDS_CLARIFICATION') {
-    const first = detail.split(/\r?\n/, 1)[0].replace(/^ +| +$/g, '');
+  if (kind === 'NEEDS_CLARIFICATION' && firstParagraph) {
+    const first = firstParagraph.split(/\r?\n/, 1)[0].replace(/^ +| +$/g, '');
     if (first.endsWith('?') && /\p{L}/u.test(first)) summary = prose(first, 499);
-  } else if (['REQUEST_CHANGES', 'READY', 'IMPLEMENTED', 'FIXES'].includes(kind)) {
-    summary = prose(detail);
   }
   return { kind, actor, checks, summary, text: outcomes.get(kind) + (summary ? ' · ' + summary : '') };
 }

@@ -300,6 +300,18 @@ These are disabled by default. Add the relevant object to the ignored profile an
 
 **GitHub Projects** uses a `project` object with `kind` (user or organization), `owner`, numeric `number`, node `id` and numeric `autoClose` workflow number. Use a private target and dedicated private project with auto-close disabled. Configure Priority options P1, P2 and P3. Status options must match [the board mapping](project-sync.mjs). Dashboard startup enables sync including writes. Only a verified move by the configured login to Ready for development after activation can add a new issue. Do not configure this integration until board writes are authorized.
 
+## Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on every pull request into `main`, on merge groups and after pushes to `main`. Keep the three job names stable because the branch rules use them.
+
+| Check | What it verifies |
+| --- | --- |
+| Automated tests | Node 24 runs `npm test` against disposable fixtures. |
+| Browser tests | Playwright runs `npm run test:ui` with Chromium. |
+| Security checks | Gitleaks scans the commit history reachable from the tested revision with redaction enabled. The npm audit fails on high or critical advisories in the lockfile, including development dependencies. |
+
+For a local repeat, run `npm ci --ignore-scripts`, `npm test`, `npx playwright install chromium` and `npm run test:ui`. Use `npm audit --package-lock-only --include=dev --audit-level=high` and `gitleaks git --redact=100 --no-banner --log-opts=HEAD .` for the security checks. Never paste detected credentials into a pull request. Revoke any exposed credential before following up on the finding.
+
 ## Test the runner
 
 For supervised visual review, set `AUTOMATION_TEST_SCREENSHOTS` to a separate private output directory for each revision in the isolated UI runs. Retain the fictional screenshots locally before discarding the containers. Compare matching desktop and phone dashboard views on the baseline and candidate. Review the candidate's empty and populated offline Inbox and compare each `offline-before-refresh` image with its `offline-after-refresh` partner for the same width. Check the search, focused message, pending question and connection indicator. The candidate UI suite saves images in a temporary directory when the variable is unset. See the [supervised release criteria](PLAN.md#supervised-release-criteria).

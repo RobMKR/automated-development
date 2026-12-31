@@ -102,7 +102,8 @@ export async function bootstrapSelf({ profile = 'self', port = '47834', bind = f
   }
   const warning = withRegistrationLock(directory, () => {
     checkReservation();
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    if (!bind) mkdirSync(folder, { recursive: true, mode: 0o700 });
+    else if (!existsSync(folder)) throw Error('Prepare the offline self profile before binding');
     if (realpathSync(folder) !== folder) throw Error('Unexpected profile folder');
   });
   if (warning) throw Error('Inspect the registration lock before continuing preparation.');

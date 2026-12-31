@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { settings, fingerprint } from './settings.mjs';
 import { validate } from './profile.mjs';
 import { allowedFile } from './workspace.mjs';
@@ -135,6 +136,48 @@ test('rejected local bootstrap leaves an existing project and the requested port
   assert.equal(readFileSync(active, 'utf8'), original);
   assert.ok(!existsSync(join(profiles, 'project')));
   assert.match(prepare('--profile', 'other'), /Offline only/);
+});
+
+test('binding before preparation leaves a custom profile name available', (t) => {
+  const { root, prepare } = bootstrapFixture(t);
+  assert.throws(() => prepare('--bind', '--profile', 'sample'), /Prepare the offline self profile/);
+  assert.ok(!existsSync(join(root, '.profiles', 'sample')));
+  assert.ok(!existsSync(join(root, '.profiles', '.register')));
+});
+
+test('GitHub setup can bind only the matching self-development reservation', async (t) => {
+  const { root, exec, prepare } = bootstrapFixture(t);
+  prepare('--profile', 'sample');
+  for (const file of ['wizard-store.mjs', 'wizard-inspect.mjs', 'docker.mjs'])
+    copyFileSync(join(import.meta.dirname, file), join(root, file));
+  const { setup, loadProfile } = await import(pathToFileURL(join(root, 'profile.mjs')));
+  const { registration } = await import(pathToFileURL(join(root, 'wizard-store.mjs')));
+  const folder = join(root, '.profiles');
+  const store = registration(folder, () => join(root, 'state'), async () => true);
+  const execute = (cmd, args, options) => {
+    if (cmd === 'git') return exec(options.cwd, cmd, ...args);
+    assert.deepEqual(args.slice(0, 3), ['api', '--hostname', 'github.com']);
+    if (args[3] === 'user') return JSON.stringify({ login: 'example' });
+    assert.equal(args[3], 'repos/example/fixture');
+    return JSON.stringify({
+      full_name: 'example/fixture', node_id: 'R_fixture', private: true,
+      archived: false, default_branch: 'main', permissions: { push: true },
+    });
+  };
+  const bind = (port) => setup({
+    profile: 'sample', repo: 'example/fixture', checkout: join(folder, 'sample', 'checkout'),
+    selfDevelopment: true, checks: 'test,test:ui', port,
+  }, execute, store);
+  await assert.rejects(bind(47835), /private profile storage/);
+  assert.ok(!existsSync(join(folder, 'sample.json')));
+  await bind(47834);
+  const active = loadProfile('sample');
+  assert.equal(active.port, 47834);
+  assert.equal(active.account, 'example');
+  assert.equal(active.selfDevelopment, true);
+  assert.equal(active.delivery, 'local');
+  assert.equal(active.merge, false);
+  await assert.rejects(bind(47834), /already used/);
 });
 
 test('bootstrap rejects browser-blocked ports before reserving a profile', (t) => {

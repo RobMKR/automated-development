@@ -20,13 +20,26 @@ export const relatedPull = (n, p) =>
 const localList = /^#[1-9]\d*(?:\s*,\s*#[1-9]\d*)*(?:(?:\s*,)?\s+and\s+#[1-9]\d*)?$/i;
 const invalidDependency = 'Invalid dependency list. Use "Depends on #12, #13".';
 
+// A wrapped list is ambiguous. Reject it instead of checking only the first
+// line. Ordinary prose, headings and a new "Depends on" line are independent.
+function continuesDependency(line) {
+  const text = line.replace(/^[*_]+/, '');
+  if (/^[,;]|^(?:and|or|&)$/i.test(text)) return true;
+  const ref = text.replace(/^(?:(?:and|or)\b|&)\s*/i, '').replace(/^[*_`[(<]+/, '');
+  return /^(?:[^\s/#]+\/[^\s/#]+)?#\d|^https?:\/\/\S+\/(?:issues|pull)\/\d/i.test(ref);
+}
+
 export function dependencies(body) {
   const ids = new Set();
+  let afterDeclaration = false;
   for (const raw of (body ?? '').split(/\r\n?|\n/)) {
     const line = raw.trim().replace(/^(?:-\s*|[+*]\s+)/, '');
-    if (!/^\**depends\s+on\b/i.test(line)) continue;
+    if (afterDeclaration && continuesDependency(line))
+      throw Error('Invalid dependency continuation. Repeat "Depends on" on each line.');
+    afterDeclaration = /^\**depends\s+on\b/i.test(line);
+    if (!afterDeclaration) continue;
     const declaration = line
-      .replace(/^(\*{1,2})(depends\s+on\b.*)\1$/i, '$2')
+      .replace(/^(\*{1,2})(depends\s+on\b.*)\1(?=\.|$)/i, '$2')
       .replace(/^(\*{1,2})(depends\s+on:?)\1/i, '$2')
       .replace(/^depends\s+on\b\s*:?/i, '')
       .trim()

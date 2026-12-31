@@ -137,6 +137,22 @@ test('dependency lists preserve every local ID once and leave related issues out
   assert.deepEqual(dependencies('- **Depends on #12, #13**'), [12, 13]);
   assert.deepEqual(dependencies('Depends on #1, #2 and #3. Related to #4'), [1, 2, 3]);
 });
+test('balanced dependency emphasis can end before punctuation or a related sentence', () => {
+  for (const line of [
+    '**Depends on #3**.',
+    '*Depends on #3*.',
+    '- **Depends on #3**. Related to #4',
+    '**Depends on #3.**',
+    '**Depends on #3. Related to #4**',
+  ]) assert.deepEqual(dependencies(line), [3], line);
+  for (const suffix of ['. #4', '. Related to #4; #5', '. Related to org/repo#4', '*.', ' and #4'])
+    assert.throws(() => dependencies('**Depends on #3**' + suffix), /Invalid dependency/, suffix);
+});
+test('separate declarations, headings and ordinary prose can follow a dependency', () => {
+  assert.deepEqual(dependencies('Depends on #3\nDepends on #4'), [3, 4]);
+  for (const text of ['And keep the example in #4.', 'Related to #4', '## Notes', '# Heading', 'Android support'])
+    assert.deepEqual(dependencies('Depends on #3\n' + text), [3], text);
+});
 test('malformed dependency lines cannot yield even a partial list', () => {
   for (const declaration of [
     'Depends on',
@@ -155,30 +171,44 @@ test('malformed dependency lines cannot yield even a partial list', () => {
     'Depends on #9007199254740993',
   ]) assert.throws(() => dependencies('Depends on #2\n' + declaration), /Invalid dependency/, declaration);
 });
-test('invalid dependencies block the picker and an interrupted claim before any lookup or worker', async () => {
+async function assertBlockedDeclaration(declaration, reason) {
   const done = { ...issue(3), state: 'closed', state_reason: 'completed' };
   const open = { ...issue(4), labels: [] };
-  const task = { ...issue(11), body: 'Epic #1\nDepends on #3, #4' };
+  const task = { ...issue(11), body: 'Epic #1\n' + declaration };
   const issues = [done, open, task];
-  assert.equal(select(issues).skipped[0].reason, 'Unfinished dependency #4');
+  const { ready, skipped } = select(issues);
+  assert.deepEqual(ready, [], declaration);
+  assert.match(skipped[0].reason, reason);
+  const row = issueView(issues).find((i) => i.number === task.number);
+  assert.equal(row.reason, skipped[0].reason);
+  assert.equal(row.waitFor, undefined);
+  const item = { number: task.number, checkpoint: { step: 'claim', authorized: true } };
+  const context = { gh: {}, worker: () => assert.fail('Unexpected worker') };
+  await assert.rejects(processIssue(item, task, context), reason);
+}
+test('wrapped prerequisites block selection and interrupted claims across line endings', async () => {
+  for (const newline of ['\n', '\r\n', '\r']) {
+    for (const tail of [
+      'and #4', ', #4', '; #4', 'AND other/repo#4', '; other/repo#4', '#4', 'or #4',
+      'and **#4**', '& #4', 'and https://github.com/other/repo/issues/4', 'and' + newline + '#4',
+    ]) await assertBlockedDeclaration('Depends on #3' + newline + '  ' + tail, /Invalid dependency/);
+  }
+});
+test('invalid dependencies block the picker and an interrupted claim before any lookup or worker', async () => {
   for (const [declaration, reason] of [
     ['Depends on #3; #4', /Invalid dependency/],
     ['Depends on other/repo#3', /local issue numbers/],
     ['Depends on #3, other/repo#4', /local issue numbers/],
     ['Depends on https://github.com/other/repo/issues/3', /local issue numbers/],
-  ]) {
-    task.body = 'Epic #1\n' + declaration;
-    const { ready, skipped } = select(issues);
-    assert.deepEqual(ready, []);
-    assert.match(skipped[0].reason, reason);
-    const row = issueView(issues).find((i) => i.number === task.number);
-    assert.equal(row.reason, skipped[0].reason);
-    assert.equal(row.waitFor, undefined);
-    const item = { number: task.number, checkpoint: { step: 'claim', authorized: true } };
-    const context = { gh: {}, worker: () => assert.fail('Unexpected worker') };
-    await assert.rejects(processIssue(item, task, context), reason);
-  }
-  task.body = 'Epic #1\nDepends on #3';
+  ]) await assertBlockedDeclaration(declaration, reason);
+});
+test('valid local dependencies wait for every prerequisite and ignore related issues', () => {
+  const done = { ...issue(3), state: 'closed', state_reason: 'completed' };
+  const open = { ...issue(4), labels: [] };
+  const task = { ...issue(11), body: 'Epic #1\nDepends on #3, #4' };
+  const issues = [done, open, task];
+  assert.equal(select(issues).skipped[0].reason, 'Unfinished dependency #4');
+  task.body = 'Epic #1\n**Depends on #3**. Related to #4';
   assert.deepEqual(select(issues).ready, [task]);
 });
 test('selection honors priority, explicitly queued tasks, dependencies and approvals', () => {

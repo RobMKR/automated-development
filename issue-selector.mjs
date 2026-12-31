@@ -15,14 +15,32 @@ export const relatedPull = (n, p) =>
   p.head?.ref?.startsWith('codex/automated-' + n + '-') ||
   new RegExp('(?:^|\\s)#' + n + '(?![0-9])').test(p.title + ' ' + p.body);
 
+// Validate the whole list before extracting IDs. A valid prefix never makes
+// an ambiguous declaration safe to use for selection or claim recovery.
+const localList = /^#[1-9]\d*(?:\s*,\s*#[1-9]\d*)*(?:(?:\s*,)?\s+and\s+#[1-9]\d*)?$/i;
+const invalidDependency = 'Invalid dependency list. Use "Depends on #12, #13".';
+
 export function dependencies(body) {
   const ids = new Set();
-  for (const line of (body ?? '').split('\n')) {
-    const match = line.match(/^\s*(?:-\s*)?\**Depends on\b\s*:?\s*([^.;\n]+)/i);
-    if (!match) continue;
-    const numbers = match[1].match(/#\d+/g);
-    if (!numbers) throw Error('Unreadable dependency');
-    for (const number of numbers) ids.add(Number(number.slice(1)));
+  for (const raw of (body ?? '').split(/\r\n?|\n/)) {
+    const line = raw.trim().replace(/^(?:-\s*|[+*]\s+)/, '');
+    if (!/^\**depends\s+on\b/i.test(line)) continue;
+    const declaration = line
+      .replace(/^(\*{1,2})(depends\s+on\b.*)\1$/i, '$2')
+      .replace(/^(\*{1,2})(depends\s+on:?)\1/i, '$2')
+      .replace(/^depends\s+on\b\s*:?/i, '')
+      .trim()
+      .replace(/\.$/, '');
+    if (declaration.includes('/'))
+      throw Error('Invalid dependency. Use local issue numbers without repository names or URLs.');
+    // Existing issues can end with a separate "Related to #N" sentence.
+    const lists = declaration.split(/\.\s+related to\s+/i);
+    if (lists.length > 2 || !lists.every((list) => localList.test(list))) throw Error(invalidDependency);
+    for (const [digits] of lists[0].matchAll(/\d+/g)) {
+      const number = Number(digits);
+      if (!Number.isSafeInteger(number)) throw Error(invalidDependency);
+      ids.add(number);
+    }
   }
   return [...ids];
 }

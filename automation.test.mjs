@@ -130,8 +130,58 @@ test('battery, missing usage, weekly reserve and start buffer abort at boundary'
     }
   }
 });
-test('selection honors priority, explicitly queued tasks, dependencies and approvals', () => {
+test('dependency lists preserve every local ID once and leave related issues out', () => {
+  assert.deepEqual(dependencies('Mentions #1 and depends on #2 in prose.'), []);
+  assert.deepEqual(dependencies(' - **Depends on:** #3, #5, and #7.\r\n* Depends on #5 and #9'), [3, 5, 7, 9]);
+  assert.deepEqual(dependencies('**Depends on**: #12,#13\nDEPENDS ON #14.'), [12, 13, 14]);
+  assert.deepEqual(dependencies('- **Depends on #12, #13**'), [12, 13]);
   assert.deepEqual(dependencies('Depends on #1, #2 and #3. Related to #4'), [1, 2, 3]);
+});
+test('malformed dependency lines cannot yield even a partial list', () => {
+  for (const declaration of [
+    'Depends on',
+    'Depends on:',
+    'Depends on ; #4',
+    'Depends on #3. #4',
+    'Depends on #3,',
+    'Depends on #3,, #4',
+    'Depends on #3 #4',
+    'Depends on #3 or #4',
+    'Depends on #3, #4beta',
+    'Depends on #3. Related to #5; #4',
+    'Depends on #3,\n#4',
+    'Depends on #0',
+    'Depends on #03',
+    'Depends on #9007199254740993',
+  ]) assert.throws(() => dependencies('Depends on #2\n' + declaration), /Invalid dependency/, declaration);
+});
+test('invalid dependencies block the picker and an interrupted claim before any lookup or worker', async () => {
+  const done = { ...issue(3), state: 'closed', state_reason: 'completed' };
+  const open = { ...issue(4), labels: [] };
+  const task = { ...issue(11), body: 'Epic #1\nDepends on #3, #4' };
+  const issues = [done, open, task];
+  assert.equal(select(issues).skipped[0].reason, 'Unfinished dependency #4');
+  for (const [declaration, reason] of [
+    ['Depends on #3; #4', /Invalid dependency/],
+    ['Depends on other/repo#3', /local issue numbers/],
+    ['Depends on #3, other/repo#4', /local issue numbers/],
+    ['Depends on https://github.com/other/repo/issues/3', /local issue numbers/],
+  ]) {
+    task.body = 'Epic #1\n' + declaration;
+    const { ready, skipped } = select(issues);
+    assert.deepEqual(ready, []);
+    assert.match(skipped[0].reason, reason);
+    const row = issueView(issues).find((i) => i.number === task.number);
+    assert.equal(row.reason, skipped[0].reason);
+    assert.equal(row.waitFor, undefined);
+    const item = { number: task.number, checkpoint: { step: 'claim', authorized: true } };
+    const context = { gh: {}, worker: () => assert.fail('Unexpected worker') };
+    await assert.rejects(processIssue(item, task, context), reason);
+  }
+  task.body = 'Epic #1\nDepends on #3';
+  assert.deepEqual(select(issues).ready, [task]);
+});
+test('selection honors priority, explicitly queued tasks, dependencies and approvals', () => {
   const tasks = [
     issue(12, 2),
     issue(10),

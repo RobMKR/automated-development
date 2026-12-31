@@ -69,6 +69,13 @@ for (const from of ['needs-input', 'blocked']) {
     assert.equal(row().order, 0);
   });
 }
+test('a malformed dependency cannot authorize requeue even with a matching wait target', async () => {
+  const f = fixture('blocked');
+  f.task.body = 'Epic #5\nDepends on #85; #80';
+  assert.equal(f.row().canRequeue, false);
+  await assert.rejects(f.edit(), /Invalid dependency/);
+  assert.deepEqual(f.writes, []);
+});
 test('waiting entries can be removed without a run', async () => {
   const { edit, row, writes } = fixture('blocked');
   await edit();

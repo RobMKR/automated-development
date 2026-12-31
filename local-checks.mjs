@@ -7,20 +7,8 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { run } from './process.mjs';
 import { check } from './github.mjs';
 
-export async function checkDocker(signal) {
-  const docker = (args) => run('docker', args, { signal, timeout: 15000, silent: true });
-  try {
-    const endpoint =
-      process.env.DOCKER_HOST && !process.env.DOCKER_CONTEXT
-        ? process.env.DOCKER_HOST
-        : await docker(['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}']);
-    check(endpoint.startsWith('unix:///'), 'Expected a local Docker socket');
-    await docker(['version', '--format', '{{.Server.Version}}']);
-  } catch {
-    signal?.throwIfAborted();
-    throw Error('Start Docker on this Mac and select a local Docker context before running tests.');
-  }
-}
+import { checkDocker } from './docker.mjs';
+export { checkDocker };
 
 // Build with only the repository's locked dependency manifests. PR source is unpacked
 // later inside a disposable container sharing only the test database's loopback.
@@ -45,6 +33,17 @@ RUN npm ci --ignore-scripts --no-audit --no-fund && npm cache clean --force
 ENV NEXT_TELEMETRY_DISABLED=1 CI=1 PGHOST=127.0.0.1 PGDATABASE=automation PGUSER=automation PGPASSWORD=ephemeral-local-check
 `;
 }
+export async function prepareSnapshot(exec, head, source, deps) {
+  mkdirSync(deps);
+  await exec('git', ['archive', '-o', source, head]);
+  const manifests = (await exec('git', ['ls-tree', '-r', '--name-only', head]))
+    .split('\n')
+    .filter(
+      (s) => /^(?:[a-zA-Z0-9_@.-]+\/)*package\.json$/.test(s) && !s.startsWith('-') && !s.includes('..'),
+    );
+  await exec('tar', ['-xf', source, '-C', deps, 'package-lock.json', ...manifests]);
+}
+
 export async function localChecks(item, { signal, minutes = 25, progress = () => {} } = {}) {
   const { head, base, number, path: cwd } = item;
   check(/^[0-9a-f]{40}$/.test(head), 'Expected a full commit SHA for local checks');
@@ -76,14 +75,7 @@ export async function localChecks(item, { signal, minutes = 25, progress = () =>
     const deps = join(dir, 'deps'),
       source = join(dir, 'snapshot.tar'),
       id = join(dir, 'image');
-    mkdirSync(deps);
-    await exec('git', ['archive', '-o', source, head]);
-    const manifests = (await exec('git', ['ls-tree', '-r', '--name-only', head]))
-      .split('\n')
-      .filter(
-        (s) => /^(?:[a-zA-Z0-9_@.-]+\/)*package\.json$/.test(s) && !s.startsWith('-') && !s.includes('..'),
-      );
-    await exec('tar', ['-xf', source, '-C', deps, 'package-lock.json', ...manifests]);
+    await prepareSnapshot(exec, head, source, deps);
     await docker(['build', '--iidfile', id, '-f', '-', deps], { input: imageRecipe(settings) });
     const image = readFileSync(id, 'utf8').trim();
     check(/^sha256:[0-9a-f]{64}$/.test(image), 'Missing test image');

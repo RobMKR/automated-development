@@ -3,6 +3,10 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
 export const ghBin = existsSync('/opt/homebrew/bin/gh') ? '/opt/homebrew/bin/gh' : 'gh';
+// Pin every Git read, including child Git processes, even if replacement refs
+// appear between validation and use or the parent selects a custom namespace.
+export const gitContentEnv = Object.freeze({ GIT_NO_REPLACE_OBJECTS: '1' });
+
 export function run(
   command,
   args,
@@ -31,6 +35,7 @@ export function run(
         GIT_TERMINAL_PROMPT: '0',
         GIT_SSH_COMMAND: 'ssh -oBatchMode=yes -oStrictHostKeyChecking=yes',
         ...env,
+        ...(command === 'git' && gitContentEnv),
       },
     });
     onSpawn?.(child.pid);

@@ -154,6 +154,44 @@ Stop if the reverse check fails. Review intervening edits before proceeding. Rev
 
 Use macOS, Node 24, npm, Git with a configured author, GitHub CLI signed in to github.com, a local Docker engine and a signed-in Codex installation with Sol and Astra available. The target must be a trusted npm project with a root package-lock.json, a writable GitHub origin and a main branch. Use a separate checkout for this tool.
 
+### Guided registration
+
+From the automation installation, use the wizard for the first project or run it again for another independent checkout. The existing flag-based setup examples below also work.
+
+Run the wizard from a Git clone of the automation tool with matching canonical GitHub fetch and push URLs for `origin`. **Read local origin** compares the installation and project names locally. Inspection and save also use signed-in `gh` to read both repositories’ GitHub IDs. The account needs read access to both. If either identity is unavailable or changes during review, check the origin URLs and account access before inspecting again. A separate clone of the automation repository requires supervised self-development even after a rename or transfer.
+
+```sh
+node cli.mjs wizard --checkout "$HOME/www/product-api"
+```
+
+1. Open the complete private loopback link from Terminal on this Mac. Keep the link to yourself. The final fragment authorizes this setup session. If you refresh, reopen the original link. Select **Read local origin** and verify the exact owner and repository before confirming inspection. To switch targets, cancel, stop the wizard with Control-C and supply another trusted root.
+2. Inspection and final verification need connectivity. GitHub main must match `refs/remotes/origin/main`, and the runner’s shorthand `origin/main` must resolve uniquely to that tracking ref. Check for a conflicting local branch or tag named `origin/main` and resolve any ambiguity. Update stale tracking data manually, then inspect again. The wizard reads committed files at that revision, so uncommitted edits have no effect. It runs neither dependency installation nor target scripts.
+3. Review the framework hint and click scripts in execution order. Select a script again to remove it. Include at least one test or check, including variants like `test:unit`. Select PostgreSQL for database checks. Choosing `migrate` enables it automatically. Enter a unique profile name and dashboard port. Use the suggested port if your browser blocks a custom port such as 6000. The wizard checks IPv4 loopback availability during review and again before saving. Another application can still claim the port later.
+4. Keep **local** for the first run. GitHub issue reads and signed-in Codex require network access. Direct delivery authorizes labels, comments, pushes and draft PRs. A public repository requires separate permission to disclose those changes. Merge permission allows approved squash merges and makes merging the CLI default unless you use `--draft-only`. Check branch rules and the dashboard merge switch. Slack and Project sync start disabled. In local mode choose macOS alerts separately under Inbox.
+5. Review the signed-in account, repository, visibility, exact commit, effective checks and permissions. Back lets you correct choices. If verification detects a change, return to project selection and inspect again. **Verify and save** repeats the read-only checks and publishes a private `.profiles/NAME.json`. It leaves execution, notifications and GitHub changes to separate actions. Stop the wizard with Control-C once you have the commands.
+
+Use an independent full clone outside the automation installation, with one canonical github.com origin for fetch and push (`git@github.com:OWNER/REPO.git` or HTTPS), an active repository, Issues, push permission and default branch main. Empty repositories, linked worktrees, shared object stores, self-development targets and scaffolding are outside guided setup. The wizard supports regular root `package.json` and `package-lock.json` files up to 1 MiB each, npm lock formats 1–3 and up to 256 eligible script names of at most 128 characters. The usual file and container policies apply. Confirm Git transport access and Codex sign-in separately before a run.
+
+**Verify and launch separately.** In the installation directory substitute the saved profile name for `api`. Use `npm run verify -- --profile api` for a read-only preflight. Add `--run-checks` only when ready for Docker to build and run project checks. For authorized direct delivery, initialize labels separately with `npm run runner -- --profile api --init` before operating the queue. Copy the wizard’s exact launch command, for example `npm start -- --profile api`. Dashboard startup can recover interrupted work. Open the displayed loopback address and confirm the repository in the header. Before pressing **Start run**, set one issue, 60 minutes and a 30% weekly reserve. These recommendations are manual settings.
+
+**Cancel and recover.** Cancel before saving to discard the review. If a connection drops during save, retry Save in that tab to confirm the result. If the server stopped, inspect the named profile before retrying. Registration rejects existing names, assigned ports, reserved self directories and existing target state, even after a rename. Keep earlier profiles and private history intact. After an interruption, stop all setup processes and inspect `.profiles/.register` and any `.register-*` staging folders. Remove an abandoned empty lock only after confirming that every writer has stopped. A staged file is private and incomplete until published. To undo an unused registration, stop its dashboard, ensure its workers are idle, and move only the new JSON file to a private backup outside `.profiles`. Preserve any history under `~/.automated-development`. Reuse the original profile to recover existing work.
+
+Wizard and CLI setup share a registration lock. If another writer finishes first, check the saved profiles, then review the name, port and target again. A **Profile saved** cleanup warning means the complete profile is already available. Keep its launch command and inspect the lock and staging folders as described above before the next registration. Retrying Save in the same session returns the same result.
+
+If the browser loses the response to **Back**, select **Back** again. You must review the settings again before saving. Use one tab per setup link. If another tab has already saved the profile, close the wizard and check the saved profile before starting another session.
+
+Run `npm test` for synthetic inspection, authorization, registration and failure cases. The existing `npm run test:ui` suite also exercises wizard navigation, retry and handoff on desktop and 390px Chromium with simulated services and disposable storage.
+
+### Git replacement refs
+
+Guided setup refuses target checkouts with Git replacement refs, including packed refs. It checks before inspecting the project, repeats inspection on **Verify and save**, and checks again just before publishing the profile. A failed check stops registration. The wizard leaves all refs in place.
+
+Inspect `git for-each-ref refs/replace/` in the target checkout and check whether your launch environment sets `GIT_REPLACE_REF_BASE` to another prefix. Consult the checkout owner before changing any refs. Use a separate clean clone or resolve the replacements independently, then inspect the project again, review the commit and checks, and approve a fresh save.
+
+For existing profiles, the coordinator disables object substitution on each Git invocation, even when replacements appear after registration or between reads. CLI verification, worktrees, ancestry checks, review diffs and test archives use the original objects. A manual Git command with replacements enabled can show different content for the same ID. Use `git --no-replace-objects show COMMIT:package.json` to compare. Registration cannot lock the repository against concurrent changes. Keep the checkout and its Git configuration trusted and avoid concurrent edits during setup and runs.
+
+### Command-line registration
+
 ```sh
 npm ci
 npm run setup -- --profile api --repo acme/product-api --checkout "$HOME/www/product-api" --port 47832 --checks build,migrate,test --postgres
@@ -177,6 +215,10 @@ Replace the example owner, repositories, paths and scripts with real ones. You c
 ## Supervised self-development
 
 Run `npm run bootstrap:self` from the coordinator checkout to prepare a **pending** profile offline. The default name is `self` and the port is `47834`. Override either with `-- --profile NAME --port PORT`. The command reads the local GitHub origin URL and clones committed local main into `.profiles/NAME/checkout` with its own Git database. It leaves working edits, ignored files and credentials behind. It checks the lockfile and scripts, then records `.profiles/NAME/pending.json`. Repeating preparation checks the existing clone without resetting it. A pending profile cannot run.
+
+Bootstrap checks for browser-blocked ports before reserving a profile. If an older, unused pending profile specifies a blocked port, stop setup, confirm there is no active `.profiles/NAME.json`, and move only its `pending.json` to a private backup outside `.profiles`. Repeat preparation with the same name and an available port. Keep the checkout and history intact.
+
+Bootstrap publishes each JSON file only after writing it completely. If activation stops after publishing a valid pending profile, retry with the same name and port. After an interruption, check for the shared `.profiles/.register` lock and private `.register-*` staging directories under `.profiles` and `.profiles/NAME` as described in [Guided registration](#guided-registration).
 
 **Local file mode** requires no GitHub connection. Activate with `npm run bootstrap:self -- --local`. Add a private `.profiles/self/issues/1.json` with string fields `title` and `body`. The number comes from the filename. Keep it unique across runs. Files cannot queue themselves. Use the following sequence only with authorization to run agents. The test image build may download public dependencies and Codex uses the signed-in account.
 

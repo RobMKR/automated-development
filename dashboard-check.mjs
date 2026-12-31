@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { checkWizard } from './wizard-check.mjs';
 import assert from 'node:assert/strict';
 import { serverFor, startArgs } from './dashboard.mjs';
 import { StaleHistory } from './dashboard-server.mjs';
@@ -1386,8 +1387,9 @@ try {
   assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
   console.log('Captured desktop and phone dashboard screenshots with fictional history.');
+  await checkWizard(browser);
   console.log(
-    'Isolated UI passed: keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',
+    'Isolated UI passed: wizard, keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',
   );
 } finally {
   await browser?.close();

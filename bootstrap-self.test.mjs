@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { settings, fingerprint } from './settings.mjs';
 import { validate } from './profile.mjs';
 import { allowedFile } from './workspace.mjs';
@@ -45,7 +46,7 @@ function scratch(t) {
   return root;
 }
 
-test('offline CLI prepares one independent clone and never activates a profile', (t) => {
+function bootstrapFixture(t) {
   const root = scratch(t);
   const env = {
     PATH: process.env.PATH,
@@ -74,6 +75,11 @@ test('offline CLI prepares one independent clone and never activates a profile',
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Base');
   writeFileSync(join(root, '.env'), 'FAKE=local-only');
   writeFileSync(join(root, 'package-lock.json'), 'uncommitted');
+  return { root, exec, git, prepare };
+}
+
+test('offline CLI prepares one independent clone and never activates a profile', (t) => {
+  const { root, exec, git, prepare } = bootstrapFixture(t);
   assert.throws(() => prepare('--direct'), /Unknown option/);
   assert.throws(() => prepare('--port', '80'), /Invalid port/);
   assert.match(prepare(), /Offline only/);
@@ -86,6 +92,14 @@ test('offline CLI prepares one independent clone and never activates a profile',
   assert.equal(draft.merge, false);
   assert.equal(draft.selfDevelopment, true);
   assert.deepEqual(draft.checks, ['test', 'test:ui']);
+  const lock = join(root, '.profiles', '.register');
+  mkdirSync(lock, { mode: 0o700 });
+  assert.throws(() => prepare('--local'), /\.register/);
+  assert.ok(existsSync(lock));
+  assert.ok(!existsSync(join(root, '.profiles', 'self.json')));
+  rmSync(lock, { recursive: true });
+  assert.throws(() => prepare('--profile', 'second', '--port', String(draft.port)), /port/i);
+  assert.ok(!existsSync(join(root, '.profiles', 'second')));
   assert.equal(statSync(path).mode & 0o077, 0);
   assert.equal(existsSync(join(draft.checkout, '.env')), false);
   assert.equal(statSync(join(draft.checkout, '.git')).isDirectory(), true);
@@ -110,6 +124,104 @@ test('offline CLI prepares one independent clone and never activates a profile',
   assert.throws(() => validate({ ...active, delivery: 'direct' }));
   assert.throws(() => validate({ ...active, selfDevelopment: undefined }));
 });
+
+test('rejected local bootstrap leaves an existing project and the requested port alone', (t) => {
+  const { root, prepare } = bootstrapFixture(t);
+  const profiles = join(root, '.profiles');
+  mkdirSync(profiles, { mode: 0o700 });
+  const active = join(profiles, 'project.json');
+  const original = JSON.stringify({ ...settings, port: 47832 });
+  writeFileSync(active, original);
+  assert.throws(() => prepare('--local', '--profile', 'project'), /already exists/);
+  assert.equal(readFileSync(active, 'utf8'), original);
+  assert.ok(!existsSync(join(profiles, 'project')));
+  assert.match(prepare('--profile', 'other'), /Offline only/);
+});
+
+test('binding before preparation leaves a custom profile name available', (t) => {
+  const { root, prepare } = bootstrapFixture(t);
+  assert.throws(() => prepare('--bind', '--profile', 'sample'), /Prepare the offline self profile/);
+  assert.ok(!existsSync(join(root, '.profiles', 'sample')));
+  assert.ok(!existsSync(join(root, '.profiles', '.register')));
+});
+
+test('GitHub setup can bind only the matching self-development reservation', async (t) => {
+  const { root, exec, prepare } = bootstrapFixture(t);
+  prepare('--profile', 'sample');
+  for (const file of ['wizard-store.mjs', 'wizard-inspect.mjs', 'docker.mjs'])
+    copyFileSync(join(import.meta.dirname, file), join(root, file));
+  const { setup, loadProfile } = await import(pathToFileURL(join(root, 'profile.mjs')));
+  const { registration } = await import(pathToFileURL(join(root, 'wizard-store.mjs')));
+  const folder = join(root, '.profiles');
+  const store = registration(folder, () => join(root, 'state'), async () => true);
+  const execute = (cmd, args, options) => {
+    if (cmd === 'git') return exec(options.cwd, cmd, ...args);
+    assert.deepEqual(args.slice(0, 3), ['api', '--hostname', 'github.com']);
+    if (args[3] === 'user') return JSON.stringify({ login: 'example' });
+    assert.equal(args[3], 'repos/example/fixture');
+    return JSON.stringify({
+      full_name: 'example/fixture', node_id: 'R_fixture', private: true,
+      archived: false, default_branch: 'main', permissions: { push: true },
+    });
+  };
+  const bind = (port) => setup({
+    profile: 'sample', repo: 'example/fixture', checkout: join(folder, 'sample', 'checkout'),
+    selfDevelopment: true, checks: 'test,test:ui', port,
+  }, execute, store);
+  await assert.rejects(bind(47835), /private profile storage/);
+  assert.ok(!existsSync(join(folder, 'sample.json')));
+  await bind(47834);
+  const active = loadProfile('sample');
+  assert.equal(active.port, 47834);
+  assert.equal(active.account, 'example');
+  assert.equal(active.selfDevelopment, true);
+  assert.equal(active.delivery, 'local');
+  assert.equal(active.merge, false);
+  await assert.rejects(bind(47834), /already used/);
+});
+
+test('bootstrap rejects browser-blocked ports before reserving a profile', (t) => {
+  const { root, prepare } = bootstrapFixture(t);
+  for (const flags of [[], ['--local'], ['--bind']])
+    assert.throws(() => prepare('--port', '6000', ...flags), /browser.*port/i);
+  assert.ok(!existsSync(join(root, '.profiles')));
+  assert.match(prepare('--port', '47835'), /Offline only/);
+});
+
+for (const phase of ['pending', 'active']) {
+  test('interrupted ' + phase + ' write leaves no partial profile and permits retry', (t) => {
+    const { root, exec, prepare } = bootstrapFixture(t);
+    // Inject a short write in the disposable CLI process, including when the
+    // destination is a staging file. No production fault-injection flag.
+    const fault = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (path, data, options) => {
+        if (typeof data === 'string' && data.includes('"selfDevelopment"') &&
+            data.includes('"localIssues"') === ${phase === 'active'}) {
+          write(path, data.slice(0, 12), options);
+          throw Error('simulated short write');
+        }
+        return write(path, data, options);
+      };
+      syncBuiltinESMExports();
+    `;
+    assert.throws(() => exec(root, process.execPath, '--import', 'data:text/javascript,' +
+      encodeURIComponent(fault), 'cli.mjs', 'bootstrap-self', '--local'), /simulated short write/);
+    const profiles = join(root, '.profiles');
+    const pending = join(profiles, 'self', 'pending.json');
+    const active = join(profiles, 'self.json');
+    assert.ok(!existsSync(join(profiles, '.register')));
+    assert.equal(existsSync(pending), phase === 'active');
+    if (phase === 'active') assert.equal(JSON.parse(readFileSync(pending)).port, 47834);
+    assert.ok(!existsSync(active));
+    assert.match(prepare('--profile', 'other', '--port', '47835'), /Offline only/);
+    assert.match(prepare('--local'), /Local self-development ready/);
+    assert.equal(JSON.parse(readFileSync(active)).localIssues, true);
+    for (const file of [pending, active]) assert.equal(statSync(file).mode & 0o777, 0o600);
+  });
+}
 
 test('local task files cannot authorize themselves or access GitHub', async (t) => {
   const root = scratch(t);
@@ -189,7 +301,12 @@ test('agent subprocess does not inherit unrelated credentials or runtime overrid
   const key = 'AUTOMATION_TEST_UNRELATED_TOKEN';
   process.env[key] = 'fixture';
   t.after(() => delete process.env[key]);
-  const env = workerEnvironment({ ...process.env, GH_TOKEN: 'fake', NODE_OPTIONS: '--version' });
+  const env = workerEnvironment({
+    ...process.env, GH_TOKEN: 'fake', NODE_OPTIONS: '--version',
+    GIT_NO_REPLACE_OBJECTS: '0', GIT_REPLACE_REF_BASE: 'refs/alternate/',
+  });
+  assert.equal(env.GIT_NO_REPLACE_OBJECTS, '1');
+  assert.equal(env.GIT_REPLACE_REF_BASE, undefined);
   assert.equal(env.GH_TOKEN, undefined);
   assert.equal(env.NODE_OPTIONS, undefined);
   assert.equal(

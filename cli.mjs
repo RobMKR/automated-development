@@ -4,6 +4,12 @@ import { join } from 'node:path';
 import { setup, checkOrigin, location } from './profile.mjs';
 const [command, ...argv] = process.argv.slice(2);
 async function main() {
+  if (command === 'wizard') {
+    const { values } = parseArgs({ args: argv, options: { checkout: { type: 'string' } } });
+    if (!values.checkout) throw Error('Use node cli.mjs wizard --checkout /path/to/trusted/root');
+    const { startWizard } = await import('./wizard.mjs');
+    return startWizard(values.checkout);
+  }
   if (command === 'bootstrap-self') {
     const { values } = parseArgs({
       args: argv,

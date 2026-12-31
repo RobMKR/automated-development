@@ -3,7 +3,7 @@ import { writeFileSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { allowedFile } from './workspace.mjs';
-import { run } from './process.mjs';
+import { gitContentEnv, run } from './process.mjs';
 import { codex } from './budget-monitor.mjs';
 import { cleanReport, check } from './github.mjs';
 
@@ -120,7 +120,8 @@ export async function roleInstructions(stage, base, cwd, signal) {
 
 export function workerEnvironment(env = process.env) {
   const names = ['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'CODEX_HOME'];
-  return Object.fromEntries(names.filter((key) => env[key]).map((key) => [key, env[key]]));
+  const allowed = Object.fromEntries(names.filter((key) => env[key]).map((key) => [key, env[key]]));
+  return { ...allowed, ...gitContentEnv };
 }
 
 export async function worker(stage, context, { models, signal, minutes, cwd, refresh, update, onSpawn }) {

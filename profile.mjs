@@ -1,6 +1,6 @@
 import { dirname, join, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { existsSync, lstatSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, mkdirSync, rmdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
 export const directory = join(import.meta.dirname, '.profiles');
@@ -8,6 +8,7 @@ const assert = (value, why) => {
   if (!value) throw Error(why);
 };
 const login = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/;
+export const repositoryNode = (id) => typeof id === 'string' && /^R_[a-zA-Z0-9_-]+$/.test(id);
 export function repository(repo) {
   const [owner, name, ...rest] = String(repo).split('/');
   assert(
@@ -64,6 +65,10 @@ function checkCheckoutPath(profile, p) {
   validateSelf(p);
   assert(p.checkout === join(directory, profile, 'checkout'), 'Expected the independent self-development clone');
 }
+
+export const scriptName = (name) => /^[a-z0-9][a-z0-9:_-]*$/i.test(name);
+export const testScript = (name) => /^(test|check)(:|$)/.test(name);
+
 export function validate(p) {
   repository(p.repo);
   if (p.selfDevelopment !== undefined) validateSelf(p);
@@ -76,18 +81,18 @@ export function validate(p) {
       p.localIssues === true && p.selfDevelopment && p.private && !p.account && !p.node,
       'Local issues require an independent self-development profile without GitHub credentials',
     );
-  else assert(login.test(p.account) && /^R_[a-zA-Z0-9_-]+$/.test(p.node), 'Invalid GitHub identity');
+  else assert(login.test(p.account) && repositoryNode(p.node), 'Invalid GitHub identity');
   assert(typeof p.checkout === 'string' && isAbsolute(p.checkout), 'Use an absolute checkout');
   assert(Number.isInteger(p.port) && p.port > 1023 && p.port < 65536, 'Invalid port');
   assert(
     Array.isArray(p.checks) &&
       p.checks.length > 0 &&
-      p.checks.every((x) => /^[a-z0-9][a-z0-9:_-]*$/i.test(x)) &&
+      p.checks.every(scriptName) &&
       new Set(p.checks).size === p.checks.length,
     'Expected a list of unique npm script names',
   );
   assert(
-    p.checks.some((x) => /^(test|check)(:|$)/.test(x)),
+    p.checks.some(testScript),
     'Include an npm test or check script',
   );
   assert(
@@ -126,9 +131,11 @@ export function realRemote(url, repo) {
     'https://github.com/' + repo,
   ].includes(url);
 }
-export async function checkOrigin(root, repo) {
-  const { run } = await import('./process.mjs');
-  const git = (...args) => run('git', args, { cwd: root });
+export async function checkOrigin(root, repo, git) {
+  if (!git) {
+    const { run } = await import('./process.mjs');
+    git = (...args) => run('git', args, { cwd: root });
+  }
   assert((await git('rev-parse', '--show-toplevel')) === root, 'Expected the checkout root');
   for (const flags of [[], ['--push']])
     assert(
@@ -143,12 +150,41 @@ export function planChecks(scripts, explicit) {
       ? ['check']
       : ['typecheck', 'build', 'migrate', 'test', 'export'].filter((x) => scripts[x]);
   assert(
-    checks.some((x) => /^(test|check)(:|$)/.test(x)) && checks.every((x) => Object.hasOwn(scripts, x)),
+    checks.some(testScript) && checks.every((x) => Object.hasOwn(scripts, x)),
     'Choose existing test/check scripts with --checks test,build',
   );
   return checks;
 }
-export async function setup(args) {
+
+export const cleanupWarning =
+  'Profile saved. Cleanup needs attention. Stop all setup processes and inspect .profiles before registering again.';
+
+// The final inventory and exclusive publication must run under the same
+// installation lock for CLI setup, guided setup and bootstrap reservations.
+export function withRegistrationLock(folder, publish) {
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const lock = join(folder, '.register');
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error.code === 'EEXIST') throw Error('Registration busy. Check for active setup processes and .profiles/.register.');
+    throw error;
+  }
+  let warning;
+  try {
+    warning = publish();
+  } finally {
+    try {
+      rmdirSync(lock);
+    } catch {
+      // Preserve the original error if publication failed.
+      warning = cleanupWarning;
+    }
+  }
+  return warning;
+}
+
+export async function setup(args, execute, storage) {
   const { repo, profile = 'default', checkout } = args;
   repository(repo);
   const path = location(profile);
@@ -164,9 +200,11 @@ export async function setup(args) {
     publicDelivery: !!args.public,
     checks: args.checks?.split(','),
   });
-  await checkOrigin(root, repo);
   const { run, ghBin } = await import('./process.mjs');
-  const gh = async (path) => JSON.parse(await run(ghBin, ['api', '--hostname', 'github.com', path]));
+  execute ??= run;
+  const git = (...argv) => execute('git', argv, { cwd: root });
+  await checkOrigin(root, repo, git);
+  const gh = async (path) => JSON.parse(await execute(ghBin, ['api', '--hostname', 'github.com', path]));
   const [user, r] = await Promise.all([gh('user'), gh('repos/' + repo)]);
   assert(
     r.full_name === repo &&
@@ -176,31 +214,15 @@ export async function setup(args) {
       r.permissions?.push,
     'Check repository name, access and main. To opt into public delivery, pass --direct --public.',
   );
-  const git = (...argv) => run('git', argv, { cwd: root });
   const manifest = JSON.parse(await git('show', 'origin/main:package.json'));
   await git('cat-file', '-e', 'origin/main:package-lock.json');
   const checks = planChecks(manifest.scripts ?? {}, args.checks);
   assert(!args.public || args.direct, '--public requires --direct');
   assert(!args['allow-merge'] || args.direct, '--allow-merge requires --direct');
-  const profileData = validate({
-    repo,
-    private: r.private,
-    publicDelivery: !!args.public && !!args.direct && !r.private,
-    account: user.login,
-    node: r.node_id,
-    checkout: root,
-    port: Number(args.port ?? 47832),
-    checks,
-    postgres: args.postgres || checks.includes('migrate'),
-    merge,
-    strict: args.strict ?? false,
-    delivery,
-    ...(args.selfDevelopment && { selfDevelopment: true }),
-    sol: args.sol,
-    astra: args.astra,
-  });
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(profileData, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+  const profileData = projectProfile(args, root, user, r, checks);
+  const store = storage ?? (await import('./wizard-store.mjs')).registration();
+  const warning = await store.register(profile, profileData, true);
+  if (warning) console.warn(warning);
   console.log(
     'Saved',
     path,
@@ -210,6 +232,25 @@ export async function setup(args) {
     checks.join(', '),
     '(' + profileData.delivery + '). No GitHub changes.',
   );
+}
+export function projectProfile(args, root, user, r, checks) {
+  return validate({
+    repo: args.repo,
+    private: r.private,
+    publicDelivery: !!args.public && !!args.direct && !r.private,
+    account: user.login,
+    node: r.node_id,
+    checkout: root,
+    port: Number(args.port ?? 47832),
+    checks,
+    postgres: !!args.postgres || checks.includes('migrate'),
+    merge: args['allow-merge'] ?? false,
+    strict: args.strict ?? false,
+    delivery: args.direct ? 'direct' : 'local',
+    ...(args.selfDevelopment && { selfDevelopment: true }),
+    sol: args.sol,
+    astra: args.astra,
+  });
 }
 export function statePath(p) {
   if (p.localIssues) return join(dirname(p.checkout), 'state');

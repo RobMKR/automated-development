@@ -21,6 +21,7 @@ import {
   selfChecks,
   setup,
   validate,
+  withRegistrationLock,
 } from './profile.mjs';
 import { run } from './process.mjs';
 
@@ -79,15 +80,22 @@ export async function bootstrapSelf({ profile = 'self', port = '47834', bind = f
   };
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (realpathSync(directory) !== directory) throw Error('Unexpected profile directory');
-  for (const file of readdirSync(directory).filter((f) => f.endsWith('.json'))) {
-    if (
-      join(directory, file) !== active &&
-      JSON.parse(readFileSync(join(directory, file), 'utf8')).port === port
-    )
-      throw Error('Port already assigned to another profile');
+  function checkReservation() {
+    if (existsSync(active) && !local) throw Error('Profile already exists. No changes made.');
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (path === active || path === folder || entry.name.startsWith('.')) continue;
+      const file = entry.isDirectory() ? join(path, 'pending.json') : path;
+      if (file.endsWith('.json') && existsSync(file) && JSON.parse(readFileSync(file, 'utf8')).port === port)
+        throw Error('Port already assigned to another profile');
+    }
   }
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  if (realpathSync(folder) !== folder) throw Error('Unexpected profile folder');
+  const warning = withRegistrationLock(directory, () => {
+    checkReservation();
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    if (realpathSync(folder) !== folder) throw Error('Unexpected profile folder');
+  });
+  if (warning) throw Error('Inspect the registration lock before continuing preparation.');
   if (existsSync(pending)) {
     if (!isDeepStrictEqual(JSON.parse(readFileSync(pending, 'utf8')), draft))
       throw Error('Pending self profile differs. Inspect it before continuing.');
@@ -102,17 +110,25 @@ export async function bootstrapSelf({ profile = 'self', port = '47834', bind = f
   const manifest = JSON.parse(await git(checkout, 'show', head + ':package.json'));
   planChecks(manifest.scripts ?? {}, selfChecks.join(','));
   await git(checkout, 'cat-file', '-e', head + ':package-lock.json');
-  if (!existsSync(pending))
-    writeFileSync(pending, JSON.stringify(draft, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  const issues = join(folder, 'issues');
+  const cleanup = withRegistrationLock(directory, () => {
+    checkReservation();
+    if (!existsSync(pending))
+      writeFileSync(pending, JSON.stringify(draft, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    else if (!isDeepStrictEqual(JSON.parse(readFileSync(pending, 'utf8')), draft))
+      throw Error('Pending self profile differs. Inspect it before continuing.');
+    if (local) {
+      const data = validate({ ...draft, localIssues: true, private: true });
+      if (existsSync(active) && !isDeepStrictEqual(JSON.parse(readFileSync(active, 'utf8')), data))
+        throw Error('Profile already exists. No changes made.');
+      mkdirSync(issues, { recursive: true, mode: 0o700 });
+      if (realpathSync(issues) !== issues) throw Error('Unexpected issue directory');
+      if (!existsSync(active))
+        writeFileSync(active, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    }
+  });
+  if (cleanup) console.warn('Inspect the registration lock before continuing setup.');
   if (local) {
-    const data = validate({ ...draft, localIssues: true, private: true });
-    if (existsSync(active) && !isDeepStrictEqual(JSON.parse(readFileSync(active, 'utf8')), data))
-      throw Error('Profile already exists. No changes made.');
-    const issues = join(folder, 'issues');
-    mkdirSync(issues, { recursive: true, mode: 0o700 });
-    if (realpathSync(issues) !== issues) throw Error('Unexpected issue directory');
-    if (!existsSync(active))
-      writeFileSync(active, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     console.log('Local self-development ready ·', head, '· issues', issues);
     return;
   }

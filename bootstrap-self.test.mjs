@@ -86,6 +86,14 @@ test('offline CLI prepares one independent clone and never activates a profile',
   assert.equal(draft.merge, false);
   assert.equal(draft.selfDevelopment, true);
   assert.deepEqual(draft.checks, ['test', 'test:ui']);
+  const lock = join(root, '.profiles', '.register');
+  mkdirSync(lock, { mode: 0o700 });
+  assert.throws(() => prepare('--local'), /\.register/);
+  assert.ok(existsSync(lock));
+  assert.ok(!existsSync(join(root, '.profiles', 'self.json')));
+  rmSync(lock, { recursive: true });
+  assert.throws(() => prepare('--profile', 'second', '--port', String(draft.port)), /port/i);
+  assert.ok(!existsSync(join(root, '.profiles', 'second')));
   assert.equal(statSync(path).mode & 0o077, 0);
   assert.equal(existsSync(join(draft.checkout, '.env')), false);
   assert.equal(statSync(join(draft.checkout, '.git')).isDirectory(), true);
@@ -189,7 +197,12 @@ test('agent subprocess does not inherit unrelated credentials or runtime overrid
   const key = 'AUTOMATION_TEST_UNRELATED_TOKEN';
   process.env[key] = 'fixture';
   t.after(() => delete process.env[key]);
-  const env = workerEnvironment({ ...process.env, GH_TOKEN: 'fake', NODE_OPTIONS: '--version' });
+  const env = workerEnvironment({
+    ...process.env, GH_TOKEN: 'fake', NODE_OPTIONS: '--version',
+    GIT_NO_REPLACE_OBJECTS: '0', GIT_REPLACE_REF_BASE: 'refs/alternate/',
+  });
+  assert.equal(env.GIT_NO_REPLACE_OBJECTS, '1');
+  assert.equal(env.GIT_REPLACE_REF_BASE, undefined);
   assert.equal(env.GH_TOKEN, undefined);
   assert.equal(env.NODE_OPTIONS, undefined);
   assert.equal(

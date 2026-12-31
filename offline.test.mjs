@@ -14,6 +14,7 @@ import {
 import { statePath, selfChecks } from './profile.mjs';
 import { settings } from './settings.mjs';
 import { claimWriter } from './writer.mjs';
+import { draft, wizardFixture } from './wizard-fixture.mjs';
 
 const hash = (p) => createHash('sha256').update(JSON.stringify(p)).digest('hex');
 const save = (file, data) => writeFileSync(file, JSON.stringify(data));
@@ -43,7 +44,7 @@ const guard = `
   syncBuiltinESMExports();
 `;
 
-async function sandbox(t, fileMode = false) {
+async function sandbox(t, { fileMode = false, wizard } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'offline-inbox-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const profiles = join(root, '.profiles');
@@ -57,7 +58,7 @@ async function sandbox(t, fileMode = false) {
   await once(reservation, 'listening');
   const { port } = reservation.address();
   await new Promise((resolve) => reservation.close(resolve));
-  const profile = {
+  let profile = {
     ...settings, port, delivery: 'local', merge: false, postgres: false, strict: false,
     slack: undefined, project: undefined, checks: ['test'], checkout: join(root, 'missing-target'),
   };
@@ -66,7 +67,14 @@ async function sandbox(t, fileMode = false) {
     checkout: join(profiles, 'sample', 'checkout'),
   });
   const file = join(profiles, 'sample.json');
-  save(file, profile);
+  if (wizard) {
+    wizard.project.identity.checkout = profile.checkout;
+    const session = wizard.session();
+    const { review } = await session('review', await draft(session, { name: 'sample', port }));
+    await session('save', { review });
+    copyFileSync(join(wizard.folder, 'sample.json'), file);
+    profile = JSON.parse(readFileSync(file, 'utf8'));
+  } else save(file, profile);
   const state = statePath(profile);
   const dir = fileMode ? state : join(root, basename(dirname(state)), basename(state));
   mkdirSync(dir, { recursive: true });
@@ -142,8 +150,22 @@ const report = (binding, index, title) => ({
 const archive = (dir, record) =>
   save(join(dir, record.started.replaceAll(':', '-') + '.json'), record);
 
+test('offline Inbox reads wizard-created local profiles without a checkout or service access', async (t) => {
+  const wizard = wizardFixture();
+  t.after(wizard.dispose);
+  const f = await sandbox(t, { wizard });
+  assert.equal(f.profile.repo, wizard.project.identity.repo);
+  assert.ok(!existsSync(f.profile.checkout));
+  archive(f.dir, report(f.binding, 1, 'Wizard history'));
+  archive(f.dir, report('a'.repeat(64), 2, 'Other profile'));
+  await f.start();
+  const box = await f.status();
+  assert.deepEqual(box.messages.map((m) => m.title), ['Wizard history']);
+  assert.equal(box.unread, 1);
+});
+
 test('file profile opens only filtered Inbox history and rejects every run, queue and answer operation', async (t) => {
-  const f = await sandbox(t, true);
+  const f = await sandbox(t, { fileMode: true });
   const { dir, binding, get, post, status } = f;
   const queue = join(dir, 'issue-1.json');
   const latest = join(dir, 'latest.json');

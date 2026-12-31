@@ -45,7 +45,7 @@ function scratch(t) {
   return root;
 }
 
-test('offline CLI prepares one independent clone and never activates a profile', (t) => {
+function bootstrapFixture(t) {
   const root = scratch(t);
   const env = {
     PATH: process.env.PATH,
@@ -74,6 +74,11 @@ test('offline CLI prepares one independent clone and never activates a profile',
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Base');
   writeFileSync(join(root, '.env'), 'FAKE=local-only');
   writeFileSync(join(root, 'package-lock.json'), 'uncommitted');
+  return { root, exec, git, prepare };
+}
+
+test('offline CLI prepares one independent clone and never activates a profile', (t) => {
+  const { root, exec, git, prepare } = bootstrapFixture(t);
   assert.throws(() => prepare('--direct'), /Unknown option/);
   assert.throws(() => prepare('--port', '80'), /Invalid port/);
   assert.match(prepare(), /Offline only/);
@@ -118,6 +123,62 @@ test('offline CLI prepares one independent clone and never activates a profile',
   assert.throws(() => validate({ ...active, delivery: 'direct' }));
   assert.throws(() => validate({ ...active, selfDevelopment: undefined }));
 });
+
+test('rejected local bootstrap leaves an existing project and the requested port alone', (t) => {
+  const { root, prepare } = bootstrapFixture(t);
+  const profiles = join(root, '.profiles');
+  mkdirSync(profiles, { mode: 0o700 });
+  const active = join(profiles, 'project.json');
+  const original = JSON.stringify({ ...settings, port: 47832 });
+  writeFileSync(active, original);
+  assert.throws(() => prepare('--local', '--profile', 'project'), /already exists/);
+  assert.equal(readFileSync(active, 'utf8'), original);
+  assert.ok(!existsSync(join(profiles, 'project')));
+  assert.match(prepare('--profile', 'other'), /Offline only/);
+});
+
+test('bootstrap rejects browser-blocked ports before reserving a profile', (t) => {
+  const { root, prepare } = bootstrapFixture(t);
+  for (const flags of [[], ['--local'], ['--bind']])
+    assert.throws(() => prepare('--port', '6000', ...flags), /browser.*port/i);
+  assert.ok(!existsSync(join(root, '.profiles')));
+  assert.match(prepare('--port', '47835'), /Offline only/);
+});
+
+for (const phase of ['pending', 'active']) {
+  test('interrupted ' + phase + ' write leaves no partial profile and permits retry', (t) => {
+    const { root, exec, prepare } = bootstrapFixture(t);
+    // Inject a short write in the disposable CLI process, including when the
+    // destination is a staging file. No production fault-injection flag.
+    const fault = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (path, data, options) => {
+        if (typeof data === 'string' && data.includes('"selfDevelopment"') &&
+            data.includes('"localIssues"') === ${phase === 'active'}) {
+          write(path, data.slice(0, 12), options);
+          throw Error('simulated short write');
+        }
+        return write(path, data, options);
+      };
+      syncBuiltinESMExports();
+    `;
+    assert.throws(() => exec(root, process.execPath, '--import', 'data:text/javascript,' +
+      encodeURIComponent(fault), 'cli.mjs', 'bootstrap-self', '--local'), /simulated short write/);
+    const profiles = join(root, '.profiles');
+    const pending = join(profiles, 'self', 'pending.json');
+    const active = join(profiles, 'self.json');
+    assert.ok(!existsSync(join(profiles, '.register')));
+    assert.equal(existsSync(pending), phase === 'active');
+    if (phase === 'active') assert.equal(JSON.parse(readFileSync(pending)).port, 47834);
+    assert.ok(!existsSync(active));
+    assert.match(prepare('--profile', 'other', '--port', '47835'), /Offline only/);
+    assert.match(prepare('--local'), /Local self-development ready/);
+    assert.equal(JSON.parse(readFileSync(active)).localIssues, true);
+    for (const file of [pending, active]) assert.equal(statSync(file).mode & 0o777, 0o600);
+  });
+}
 
 test('local task files cannot authorize themselves or access GitHub', async (t) => {
   const root = scratch(t);

@@ -1,6 +1,9 @@
 import { dirname, join, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { existsSync, lstatSync, readFileSync, realpathSync, mkdirSync, rmdirSync } from 'node:fs';
+import {
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  rmdirSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
 
 export const directory = join(import.meta.dirname, '.profiles');
@@ -156,8 +159,36 @@ export function planChecks(scripts, explicit) {
   return checks;
 }
 
+// Fetch's blocked HTTP ports in the supported dashboard range (1024–65535).
+const restricted = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+export const browserBlocksPort = (port) => restricted.has(port);
+export const blockedPortMessage = 'Browsers block this port. Choose another dashboard port, such as 47832.';
+
 export const cleanupWarning =
   'Profile saved. Cleanup needs attention. Stop all setup processes and inspect .profiles before registering again.';
+
+// Call under the registration lock. Inventory readers must only see complete
+// JSON, even if a write stops midway. Never replace an existing destination.
+export function publishProfile(path, profile, write = writeFileSync, remove = rmSync) {
+  const temp = mkdtempSync(join(dirname(path), '.register-'));
+  try {
+    const file = join(temp, 'profile');
+    write(file, JSON.stringify(profile, null, 2) + '\n', { mode: 0o600, flag: 'wx', flush: true });
+    linkSync(file, path);
+  } catch (error) {
+    remove(temp, { recursive: true, force: true });
+    throw error;
+  }
+  try {
+    remove(temp, { recursive: true, force: true });
+  } catch {
+    // Publication succeeded. A retry must not attempt a second write.
+    return cleanupWarning;
+  }
+}
 
 // The final inventory and exclusive publication must run under the same
 // installation lock for CLI setup, guided setup and bootstrap reservations.

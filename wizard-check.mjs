@@ -101,6 +101,15 @@ export async function checkWizard(browser) {
         await focused('#summary h1');
         await layout();
         assert.match(await page.textContent('#details'), /migrate.*test:unit/);
+        // The server accepted Back but its response never reached the page.
+        await page.route('**/edit', async (route) => {
+          const response = await route.fetch();
+          assert.equal(response.status(), 200);
+          await route.abort();
+        }, { times: 1 });
+        await page.click('#edit');
+        await alert();
+        assert.ok(await page.isVisible('#summary'));
         await page.click('#edit');
         await focused('#preferences h1');
         await page.click('#previous');

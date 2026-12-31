@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -136,6 +136,42 @@ test('strict input, consent and review binding survive forged requests, back and
   assert.equal(saved.merge, false);
 });
 
+test('Back can retry after a lost response without retaining permission to save', async (t) => {
+  const f = fixture(t);
+  const request = f.session();
+  const choices = await draft(request);
+  const { review } = await request('review', choices);
+  await request('edit', { review });
+  await request('edit', { review });
+  await assert.rejects(request('save', { review }), /expired/);
+  assert.ok(!existsSync(f.folder));
+  const fresh = await request('review', choices);
+  await assert.rejects(request('edit', { review }), /expired/);
+  await request('save', { review: fresh.review });
+});
+
+test('a stale tab cannot invalidate a newer review', async (t) => {
+  const request = fixture(t).session();
+  const stale = await draft(request);
+  const current = await draft(request, { name: 'current' });
+  const { review } = await request('review', current);
+  await assert.rejects(request('review', stale), /expired/);
+  assert.equal((await request('save', { review })).name, 'current');
+});
+
+test('completed sessions explain their status and only replay the exact save', async (t) => {
+  const f = fixture(t);
+  const request = f.session();
+  const { review } = await request('review', await draft(request));
+  const saved = await request('save', { review });
+  for (const action of ['detect', 'cancel'])
+    await assert.rejects(request(action, {}), /already registered/i);
+  await assert.rejects(request('save', { review: 'other' }));
+  await assert.rejects(request('save', { review, extra: true }));
+  assert.deepEqual(await request('save', { review }), saved);
+  assert.deepEqual(f.calls, ['detect', 'inspect', 'inspect']);
+});
+
 test('identity, visibility, SHA or script drift invalidates approval and allows a fresh review', async (t) => {
   const f = fixture(t);
   const request = f.session();
@@ -194,25 +230,52 @@ test('simultaneous submissions, including a renamed alias, publish one complete 
   assert.equal(JSON.parse(readFileSync(join(f.folder, files[0]), 'utf8')).repo, 'sample/catalog');
 });
 
+function setupCommands(identity) {
+  const { repo, account, node, checkout } = identity;
+  return async (command, args) => {
+    if (command === 'git') {
+      if (args.includes('--show-toplevel')) return checkout;
+      if (args.includes('get-url')) return 'https://github.com/' + repo + '.git';
+      if (args.includes('show')) return JSON.stringify({ scripts: { test: 'synthetic' } });
+      if (args.includes('cat-file')) return '';
+    } else if (args[0] === 'api') {
+      if (args.at(-1) === 'user') return JSON.stringify({ login: account });
+      if (args.at(-1) === 'repos/' + repo) return JSON.stringify({
+        full_name: repo, node_id: node, private: false, archived: false,
+        default_branch: 'main', permissions: { push: true },
+      });
+    }
+    throw Error('Unexpected setup command');
+  };
+}
+
+test('a held registration lock excludes both CLI and wizard until its owner releases it', async (t) => {
+  for (const writer of ['wizard', 'cli']) {
+    const f = fixture(t);
+    const { repo, checkout } = f.project.identity;
+    const request = f.session();
+    const choices = await draft(request);
+    const { review } = await request('review', choices);
+    const cli = () => setup({ profile: 'cli', repo, checkout }, setupCommands(f.project.identity), f.storage);
+    const lock = join(f.folder, '.register');
+    mkdirSync(lock, { recursive: true, mode: 0o700 });
+    await assert.rejects(writer === 'cli' ? cli() : request('save', { review }), /storage|busy/i);
+    assert.deepEqual(readdirSync(f.folder), ['.register']);
+    rmdirSync(lock);
+    if (writer === 'cli') await cli();
+    else {
+      const next = await request('review', choices);
+      await request('save', { review: next.review });
+    }
+    assert.deepEqual(readdirSync(f.folder), [(writer === 'cli' ? 'cli' : choices.name) + '.json']);
+  }
+});
+
 test('CLI and wizard writers with different names cannot share a state key or port', async (t) => {
   for (const collision of ['state', 'port']) {
     const f = fixture(t);
-    const { repo, account, node, checkout } = f.project.identity;
-    const execute = async (command, args) => {
-      if (command === 'git') {
-        if (args.includes('--show-toplevel')) return checkout;
-        if (args.includes('get-url')) return 'https://github.com/' + repo + '.git';
-        if (args.includes('show')) return JSON.stringify({ scripts: { test: 'synthetic' } });
-        if (args.includes('cat-file')) return '';
-      } else if (args[0] === 'api') {
-        if (args.at(-1) === 'user') return JSON.stringify({ login: account });
-        if (args.at(-1) === 'repos/' + repo) return JSON.stringify({
-          full_name: repo, node_id: node, private: false, archived: false,
-          default_branch: 'main', permissions: { push: true },
-        });
-      }
-      throw Error('Unexpected setup command');
-    };
+    const { repo, checkout } = f.project.identity;
+    const execute = setupCommands(f.project.identity);
     // Let both writers complete their first inventory before either publishes.
     const waiting = [];
     let racing = false;

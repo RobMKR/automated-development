@@ -44,8 +44,10 @@ export function wizardSession(source, storage) {
     requireInput(!busy, 'Another step is in progress. Wait and try again.');
     requireInput(!cancelled, 'Setup cancelled. Restart the wizard to begin again.');
     if (saved) {
+      const complete = 'Already registered. Close this wizard.';
+      requireInput(action === 'save', complete);
       fields(data, 'review');
-      requireInput(action === 'save' && data.review === saved.review, 'Already registered. Close this wizard.');
+      requireInput(data.review === saved.review, complete);
       return saved;
     }
     busy = true;
@@ -75,12 +77,14 @@ export function wizardSession(source, storage) {
       if (action === 'edit') {
         fields(data, 'review');
         requireInput(review && data.review === review.id, expired);
-        review = undefined;
+        // Back may be retried after a lost response. Revoke the save even
+        // when the browser never receives the acknowledgement.
+        review = { id: review.id };
         return {};
       }
       if (action === 'review') {
-        review = undefined;
         requireInput(project && data?.inspection === inspection, expired);
+        review = undefined;
         const profile = await selection(project, data);
         await storage.register(data.name, profile, false);
         review = { id: randomUUID(), name: data.name, profile };

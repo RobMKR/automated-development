@@ -1,21 +1,14 @@
-import {
-  linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
-  rmSync, writeFileSync,
-} from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import {
-  checkSelfCheckout, cleanupWarning, directory, location, statePath, validate, withRegistrationLock,
+  blockedPortMessage, browserBlocksPort, checkSelfCheckout, directory, location, publishProfile,
+  statePath, validate, withRegistrationLock,
 } from './profile.mjs';
 import { attempt, requireInput } from './wizard-inspect.mjs';
 
 const stat = (path) => lstatSync(path, { throwIfNoEntry: false });
 const storageError = 'Check private profile storage, permissions and any interrupted registration.';
-// Fetch's blocked HTTP ports in the supported dashboard range (1024–65535).
-const restricted = new Set([
-  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
-  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
-]);
 
 function available(port) {
   return new Promise((resolve) => {
@@ -25,7 +18,7 @@ function available(port) {
   });
 }
 
-export function registration(folder = directory, state = statePath, free = available, write = writeFileSync, remove = rmSync) {
+export function registration(folder = directory, state = statePath, free = available, write, remove) {
   function inventory(binding) {
     const names = new Set(binding ? [] : ['self']);
     const ports = new Set();
@@ -86,8 +79,7 @@ export function registration(folder = directory, state = statePath, free = avail
   const register = (name, profile, save, beforePublish) => attempt(storageError, async () => {
     location(name);
     validate(profile);
-    requireInput(!restricted.has(profile.port),
-      'Browsers block this port. Choose another dashboard port, such as 47832.');
+    requireInput(!browserBlocksPort(profile.port), blockedPortMessage);
     unique(name, profile);
     requireInput(await free(profile.port), 'Port unavailable. Choose another dashboard port.');
     if (!save) return;
@@ -96,21 +88,7 @@ export function registration(folder = directory, state = statePath, free = avail
     if (beforePublish) await beforePublish();
     return withRegistrationLock(folder, () => {
       unique(name, profile);
-      const temp = mkdtempSync(join(folder, '.register-'));
-      try {
-        const file = join(temp, 'profile');
-        write(file, JSON.stringify(profile, null, 2) + '\n', { mode: 0o600, flag: 'wx', flush: true });
-        // The exclusive link commits the registration. Cleanup cannot undo it.
-        linkSync(file, join(folder, name + '.json'));
-      } catch (error) {
-        remove(temp, { recursive: true, force: true });
-        throw error;
-      }
-      try {
-        remove(temp, { recursive: true, force: true });
-      } catch {
-        return cleanupWarning;
-      }
+      return publishProfile(join(folder, name + '.json'), profile, write, remove);
     });
   });
   return { suggest, register };

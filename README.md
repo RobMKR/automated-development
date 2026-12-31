@@ -178,6 +178,8 @@ Use an independent full clone outside the automation installation, with one cano
 
 Wizard and CLI setup share a registration lock. If another writer finishes first, check the saved profiles, then review the name, port and target again. A **Profile saved** cleanup warning means the complete profile is already available. Keep its launch command and inspect the lock and staging folders as described above before the next registration. Retrying Save in the same session returns the same result.
 
+If the browser loses the response to **Back**, select **Back** again. You must review the settings again before saving. Use one tab per setup link. If another tab has already saved the profile, close the wizard and check the saved profile before starting another session.
+
 Run `npm test` for synthetic inspection, authorization, registration and failure cases. The existing `npm run test:ui` suite also exercises wizard navigation, retry and handoff on desktop and 390px Chromium with simulated services and disposable storage.
 
 ### Git replacement refs
@@ -213,6 +215,10 @@ Replace the example owner, repositories, paths and scripts with real ones. You c
 ## Supervised self-development
 
 Run `npm run bootstrap:self` from the coordinator checkout to prepare a **pending** profile offline. The default name is `self` and the port is `47834`. Override either with `-- --profile NAME --port PORT`. The command reads the local GitHub origin URL and clones committed local main into `.profiles/NAME/checkout` with its own Git database. It leaves working edits, ignored files and credentials behind. It checks the lockfile and scripts, then records `.profiles/NAME/pending.json`. Repeating preparation checks the existing clone without resetting it. A pending profile cannot run.
+
+Bootstrap checks for browser-blocked ports before reserving a profile. If an older, unused pending profile specifies a blocked port, stop setup, confirm there is no active `.profiles/NAME.json`, and move only its `pending.json` to a private backup outside `.profiles`. Repeat preparation with the same name and an available port. Keep the checkout and history intact.
+
+Bootstrap publishes each JSON file only after writing it completely. If activation stops after publishing a valid pending profile, retry with the same name and port. After an interruption, check for the shared `.profiles/.register` lock and private `.register-*` staging directories under `.profiles` and `.profiles/NAME` as described in [Guided registration](#guided-registration).
 
 **Local file mode** requires no GitHub connection. Activate with `npm run bootstrap:self -- --local`. Add a private `.profiles/self/issues/1.json` with string fields `title` and `body`. The number comes from the filename. Keep it unique across runs. Files cannot queue themselves. Use the following sequence only with authorization to run agents. The test image build may download public dependencies and Codex uses the signed-in account.
 

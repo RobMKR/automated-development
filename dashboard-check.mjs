@@ -1,10 +1,15 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { serverFor, startArgs } from './dashboard.mjs';
-import { publicReport } from './inbox.mjs';
+import { StaleHistory } from './dashboard-server.mjs';
+import { inboxPage, publicReport } from './inbox.mjs';
 import { fingerprint } from './settings.mjs';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const screenshots = process.env.AUTOMATION_TEST_SCREENSHOTS || mkdtempSync(join(tmpdir(), 'dashboard-ui-'));
 const port = 47192;
 const app = 'http://127.0.0.1:' + port;
 const state = {
@@ -24,6 +29,137 @@ const state = {
   battery: 84,
 };
 const actions = [];
+let preparedReads;
+function fictionalThread(example) {
+  // Most recent first, as returned by the private history reader.
+  const rows = [
+    ['Astra', 'Clarification requested · Which color should we use?', { action: true, clarification: true }],
+    ['Coordinator', 'Blocked'],
+    ['Coordinator', 'Human review required · ' + 'b'.repeat(40)],
+    ['Astra', 'Review passed', { outcome: 'Automated approval · 2 local checks passed' }],
+    ['Coordinator', 'Local checks passed'],
+    ['Sol', 'Revision report', { revision: 'b'.repeat(40), outcome: 'Revision submitted · bbbbbbbb' }],
+    ['Astra', 'Review findings', { outcome: 'Changes requested' }],
+    ['Coordinator', 'Local checks passed'],
+    ['Sol', 'Implementation report', {
+      revision: 'a'.repeat(40), outcome: 'Implementation submitted · aaaaaaaa',
+    }],
+    ['Sol', 'Implementation started'],
+    ['Astra', 'Ready for implementation'],
+    ['Operator', 'Private reply · Keep the existing default.'],
+    ['Astra', 'Clarification requested · Which default should we use?', { clarification: true }],
+    ['Coordinator', 'Checking scope'],
+    ['Coordinator', 'Picked up'],
+  ];
+  return rows.map(([actor, text, extra], i) => ({
+    number: example.number, title: example.title, actor, text, ...extra,
+    time: new Date(Date.parse(example.time) - i * 60000).toISOString(),
+    id: (i + 1024).toString(16).padStart(64, '0'), unread: i % 3 !== 1,
+  }));
+}
+
+async function renderedIcon(icon) {
+  await icon.waitFor({ state: 'visible' });
+  return icon.evaluate((svg) => {
+    const path = svg.querySelector('path');
+    const style = getComputedStyle(path);
+    const bounds = path.getBoundingClientRect();
+    if (svg.getAttribute('aria-hidden') !== 'true' || style.visibility !== 'visible' ||
+        style.stroke === 'none' || style.stroke === 'rgba(0, 0, 0, 0)' || !parseFloat(style.strokeWidth) ||
+        bounds.width < 4 || bounds.height < 4 || !path.getTotalLength())
+      throw Error('Missing or invisible conversation icon');
+    return path.getAttribute('d');
+  });
+}
+
+// Hold the preparation response until navigation is complete, even on fast machines.
+async function checkLateConfirmation(page, returnToInbox) {
+  const release = Promise.withResolvers();
+  await page.route('**/api/read', async (route) => {
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    const [request] = await Promise.all([page.waitForRequest('**/api/read'), page.click('#readAll')]);
+    assert.ok(request.postDataJSON().prepare);
+    await page.click('#queue');
+    if (returnToInbox) await page.click('#inbox');
+  } finally {
+    release.resolve();
+  }
+  await page.waitForSelector('#refresh:enabled', { state: 'attached' });
+  assert.equal(await page.locator('#confirmReads[open]').count(), 0);
+  await page.click('#log');
+  assert.equal(await page.getAttribute('#log', 'aria-pressed'), 'true');
+  await page.click('#inbox');
+}
+
+async function checkConversation(view, width, mode, refresh) {
+  const entries = view.locator('#messages article');
+  assert.equal(await entries.count(), 15);
+  assert.equal(await entries.locator('.receipt').count(), 10);
+  assert.equal(await entries.locator('button').filter({ hasText: 'Mark read' }).count(), 0);
+  const text = await view.textContent('#messages');
+  for (const label of ['Astra', 'Sol', 'Coordinator', 'Operator', 'Automated approval',
+    'Human review required', 'Changes requested', 'Blocked', 'Local checks passed', 'Needs input'])
+    assert.ok(text.includes(label), label);
+  const times = await entries.locator('time').evaluateAll((nodes) => nodes.map((n) => n.dateTime));
+  assert.deepEqual(times, [...times].sort().reverse());
+  assert.equal(await entries.locator('.messageMeta svg').count(), 15);
+  const paths = new Set();
+  // The approval headline also mentions local checks. Match standalone results exactly.
+  for (const label of ['Needs input', 'Blocked', 'Automated approval · 2 local checks passed',
+    'Changes requested', 'Local checks passed']) {
+    const rows = entries.filter({ has: view.getByText(label, { exact: true }) });
+    const count = label === 'Local checks passed' ? 2 : 1;
+    assert.equal(await rows.count(), count, label);
+    for (let i = 0; i < count; i++)
+      paths.add(await renderedIcon(rows.nth(i).locator('.messageMeta svg')));
+  }
+  assert.equal(paths.size, 5);
+  const receipts = entries.getByRole('button', { name: /^Mark read/ });
+  assert.equal(await receipts.count(), 10);
+  assert.equal(await receipts.locator('svg').count(), 10);
+  await receipts.first().focus();
+  paths.add(await renderedIcon(receipts.first().locator('svg')));
+  assert.equal(paths.size, 6);
+  assert.equal(await view.locator('#messages details[open]').count(), 0);
+  assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await view.locator('#threadTitle').focus();
+  await view.screenshot({ path: join(screenshots, 'inbox-15-' + mode + '-' + width + '.png') });
+  assert.match(text, /Installation requires human approval/);
+  const summary = entries.filter({ hasText: 'Implementation submitted' }).locator('summary');
+  await summary.press('Enter');
+  assert.equal(await view.locator('#messages details[open] code').textContent(), 'a'.repeat(40));
+  await refresh();
+  assert.ok(await summary.evaluate((s) => s === document.activeElement && s.parentNode.open));
+  assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await summary.press('Space');
+  // This earlier revision only appears in the disclosure, never in a final handoff.
+  await view.fill('#mailSearch', 'A'.repeat(40));
+  assert.equal(await view.locator('#threadsList button').count(), 1);
+  await view.click('#threadsList button');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.textContent(), /Implementation submitted/);
+  await view.fill('#mailSearch', '');
+  await view.click('#threadsList button');
+  await view.locator('#onlyUnread').press('Enter');
+  assert.equal(await entries.count(), 10);
+  await view.locator('#onlyUnread').press('Space');
+  assert.equal(await entries.count(), 15);
+  for (const key of ['Escape', 'Enter']) {
+    await view.locator('#readAll').press('Enter');
+    await view.waitForSelector('#cancelReads:focus');
+    await refresh();
+    assert.ok(await view.isEnabled('#readAll'));
+    assert.ok(await view.isVisible('#confirmReads'));
+    assert.ok(await view.locator('#cancelReads').evaluate((button) => button === document.activeElement));
+    await view.keyboard.press(key);
+    await view.waitForSelector('#readAll:enabled:focus');
+    assert.ok(await view.isHidden('#confirmReads'));
+    assert.equal(await entries.locator('.receipt').count(), 10);
+  }
+}
 let delayNextRead = false,
   failWrite = false;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -32,6 +168,8 @@ const fixture = serverFor(
     async status() {
       const snapshot = structuredClone(state);
       if (snapshot.inbox?.messages.length > 200) {
+        snapshot.inbox.unread = snapshot.inbox.messages.filter((m) => m.unread).length;
+        snapshot.inbox.pending = snapshot.inbox.messages.filter((m) => m.action).length;
         snapshot.inbox.messages = snapshot.inbox.messages.slice(0, 200);
         snapshot.inbox.more = snapshot.inbox.messages.at(-1).id;
       }
@@ -59,6 +197,18 @@ const fixture = serverFor(
         } };
       }
       if (op === 'read') {
+        if (d.prepare) {
+          assert.equal(d.prepare, state.inbox.version);
+          preparedReads = state.inbox.messages.filter((m) => m.unread);
+          assert.equal(d.count, preparedReads.length);
+          return { selection: 'fictional', count: d.count };
+        }
+        if (d.selection) {
+          assert.deepEqual(d, { selection: 'fictional', count: preparedReads.length });
+          for (const m of preparedReads) m.unread = false;
+          state.inbox.version = 'bulk-receipts';
+          return;
+        }
         if (['over-page', 'filtered-arrival'].includes(state.inbox.version)) {
           assert.deepEqual(d.ids, [state.inbox.messages[200].id]);
           state.inbox.version = 'boundary-read';
@@ -143,7 +293,7 @@ const fixture = serverFor(
 );
 fixture.listen(port, '127.0.0.1');
 await once(fixture, 'listening');
-let browser;
+let browser, viewer;
 try {
   const exe =
     process.platform === 'linux'
@@ -371,11 +521,7 @@ try {
       await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       'overflow at ' + width,
     );
-    if (process.env.AUTOMATION_TEST_SCREENSHOTS)
-      await page.screenshot({
-        path: process.env.AUTOMATION_TEST_SCREENSHOTS + '/dashboard-' + width + '.png',
-        fullPage: true,
-      });
+    await page.screenshot({ path: join(screenshots, 'dashboard-' + width + '.png'), fullPage: true });
   }
   active.stage = 'local';
   active.activity = 'Playwright browser tests';
@@ -930,11 +1076,321 @@ try {
   assert.equal(await page.locator('#messages article').count(), 1);
   assert.ok(state.inbox.messages[1].unread);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.fill('#mailSearch', '');
+  await page.click('#threads');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 1360, height: 820 });
+  const conversation = fictionalThread(example);
+  Object.assign(conversation[0], { question: 'd'.repeat(64) });
+  state.inbox = { alerts: false, messages: conversation, version: 'conversation' };
+  await reload();
+  await checkLateConfirmation(page, false);
+  await checkLateConfirmation(page, true);
+  await page.locator('#threadsList button').press('Enter');
+  await page.fill('#answer', 'Save the draft across receipt updates.');
+  for (const width of [1360, 390]) {
+    await page.setViewportSize({ width, height: 820 });
+    await checkConversation(page, width, 'connected', reload);
+    assert.equal(await page.inputValue('#answer'), 'Save the draft across receipt updates.');
+  }
+  await page.focus('#messages article summary');
+  await page.keyboard.press('Enter');
+  const opened = page.locator('#messages details[open] summary');
+  state.inbox.messages.unshift({ ...arrival, unread: true });
+  state.inbox.version = 'conversation-arrival';
+  await reload();
+  assert.ok(await focused(opened));
+  assert.equal(await page.inputValue('#answer'), 'Save the draft across receipt updates.');
+
+  // Mark all covers entries outside the search, the issue and the loaded
+  // window. The confirmation count must stay tied to the prepared selection.
+  const unseen = updates.map((m) => ({ ...m, number: incoming.number, unread: true }));
+  state.inbox = {
+    version: 'bulk', alerts: false,
+    messages: [...conversation, ...unseen, { ...incoming, number: undefined, unread: true }],
+  };
+  await reload();
+  await page.fill('#mailSearch', 'Which color');
+  await page.locator('#threadsList button').press('Enter');
+  assert.equal(await page.locator('#messages article').count(), 1);
+  const count = state.inbox.messages.filter((m) => m.unread).length;
+  assert.ok(count > 200);
+  await page.locator('#readAll').press('Enter');
+  await page.waitForSelector('#cancelReads:focus');
+  assert.match(await page.textContent('#readTitle'), new RegExp(String(count)));
+  assert.match(await page.textContent('#readScope'), /All issues and runs/);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#readAll:enabled:focus');
+  assert.ok(state.inbox.messages.every((m, index) => index < 15 || m.unread));
+  assert.equal(state.inbox.messages.filter((m) => m.unread).length, count);
+  await page.click('#readAll');
+  await page.waitForSelector('#confirmReads:visible');
+  state.inbox.messages.unshift({ ...arrival, unread: true });
+  state.inbox.version = 'bulk-arrival';
+  await reload();
+  assert.match(await page.textContent('#readTitle'), new RegExp(String(count)));
+  await page.locator('#commitReads').press('Enter');
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '1');
+  assert.ok(state.inbox.messages[0].unread);
+  assert.ok(state.inbox.messages.slice(1).every((m) => !m.unread));
+  assert.match(await page.textContent('#mailStatus'), /1 need input/);
+  assert.equal(await page.inputValue('#answer'), 'Save the draft across receipt updates.');
+  await page.click('#onlyUnread');
+  assert.equal(await page.locator('#messages article').count(), 0);
+  assert.equal(await page.inputValue('#answer'), 'Save the draft across receipt updates.');
+  await page.click('#onlyUnread');
+  assert.match(await page.textContent('#messages'), /Needs input/);
+  await page.click('#readAll');
+  await page.click('#commitReads');
+  await page.waitForFunction(() => document.querySelector('#unread').textContent === '0');
+  assert.ok(await page.isVisible('#moreHistory'));
+  await page.click('#onlyUnread');
+  assert.ok(await page.isHidden('#moreHistory'));
+  assert.match(await page.textContent('#messages'), /All caught up/);
+  assert.match(await page.textContent('#mailStatus'), /0 unread · 1 need input/);
+  await page.fill('#mailSearch', '');
+  assert.match(await page.textContent('#threadsList'), /Turn off Unread only/);
+  await page.click('#onlyUnread');
+  assert.ok(await page.isVisible('#moreHistory'));
+  await page.close();
+
+  // Exercise the same HTTP allowlist and asset bindings with a fictional Inbox.
+  let box = { messages: [], alerts: false };
+  const seen = [];
+  const historyVersions = [];
+  let otherTabReads = 0;
+  viewer = serverFor({
+    status: () => ({ inbox: inboxPage(box) }),
+    action(op, body) {
+      if (op === 'history') {
+        historyVersions.push(body.version);
+        // Simulate a second tab saving a receipt and refreshing the shared
+        // snapshot after status but before this request reaches the reader.
+        if (otherTabReads > 0) {
+          const next = box.messages.find((m) => m.unread && !m.action);
+          next.unread = false;
+          box.version += '-receipt';
+          otherTabReads--;
+        }
+        if (body.version !== box.version) throw new StaleHistory();
+        return { inbox: inboxPage(box, body.before) };
+      }
+      if (op === 'read' && body.prepare) {
+        assert.deepEqual(body, { prepare: box.version, count: box.messages.filter((m) => m.unread).length });
+        seen.push('prepare');
+        return { selection: 'fictional', count: body.count };
+      }
+      seen.push(op);
+      if (op === 'read') {
+        assert.deepEqual(body.ids, [example.id]);
+        box.messages[0].unread = false;
+      } else if (op === 'alerts') box.alerts = body.enabled;
+      else throw Error('Unexpected offline action');
+    },
+  }, 0, { offline: true });
+  viewer.listen(0, '127.0.0.1');
+  await once(viewer, 'listening');
+  const origin = 'http://127.0.0.1:' + viewer.address().port;
+  const unexpected = [];
+  for (const width of [1360, 375, 390]) {
+    const view = await browser.newPage({ viewport: { width, height: 820 }, reducedMotion: 'reduce' });
+    view.setDefaultTimeout(10000);
+    view.on('pageerror', (error) => errors.push(error.message));
+    await view.addInitScript(() => {
+      window.notificationAttempts = 0;
+      window.Notification = class {
+        static permission = 'denied';
+        static requestPermission() {
+          window.notificationAttempts++;
+          return Promise.resolve('denied');
+        }
+        constructor() { window.notificationAttempts++; }
+      };
+    });
+    let disconnected = false;
+    await view.route('**/*', (route) => {
+      const url = route.request().url();
+      if (!url.startsWith(origin + '/') ||
+          (url.includes('/api/') && !/^\/api\/(status|read|alerts|history)$/.test(new URL(url).pathname))) {
+        unexpected.push(url);
+        return route.abort();
+      }
+      if (disconnected && url.endsWith('/api/status')) return route.abort();
+      return route.continue();
+    });
+    box = { messages: [], alerts: false };
+    await view.goto(origin);
+    await view.waitForSelector('#mail:visible');
+    assert.match(await view.textContent('#threadsList'), /No saved messages/);
+    await view.screenshot({ path: join(screenshots, 'offline-empty-' + width + '.png') });
+    assert.match(await view.textContent('.viewerIntro'), /without --offline/);
+    assert.ok(await view.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches));
+    assert.ok(await view.isVisible('header .viewerOnly'));
+    assert.ok(await view.isHidden('#offline'));
+    assert.equal(await view.locator('a[href]').count(), 0);
+    for (const id of ['start', 'resume', 'queue', 'refresh', 'configure', 'add', 'submitReply'])
+      assert.ok(await view.isHidden('#' + id), id);
+    const poll = () => view.evaluate(() => import('/app.js').then((module) => module.load()));
+    const pendingQuestion = { ...example, action: true, unread: true, question: 'a'.repeat(64) };
+    box.messages = [
+      { ...pendingQuestion },
+      { ...incoming, unread: true },
+    ];
+    await poll();
+    await view.focus('#mailSearch');
+    await view.keyboard.type(example.text);
+    const row = view.locator('#threadsList button');
+    assert.equal(await row.count(), 1);
+    await row.focus();
+    await view.keyboard.press('Space');
+    await view.waitForSelector('#threadTitle:focus');
+    assert.ok(await view.isHidden('#reply'));
+    assert.match(await view.textContent('#messages'), /Needs input/);
+    assert.ok(await view.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await view.screenshot({ path: join(screenshots, 'offline-' + width + '.png') });
+    const read = view.locator('#messages article button');
+    await read.focus();
+    await poll();
+    assert.ok(await read.evaluate((b) => b === document.activeElement && getComputedStyle(b).outlineStyle !== 'none'));
+    await view.keyboard.press('Enter');
+    await view.waitForFunction(() => document.getElementById('mailStatus').textContent.startsWith('1 unread'));
+    assert.match(await view.textContent('#messages'), /Needs input/);
+    assert.ok(box.messages[0].action && !box.messages[0].unread && box.messages[1].unread);
+    await view.check('#alerts');
+    await view.waitForSelector('#alerts:enabled');
+    assert.equal(box.alerts, true);
+
+    // Keep the searched question focused as it moves from entry 200 to 201.
+    box = {
+      alerts: true, version: 'boundary',
+      messages: [...updates.map((m) => ({ ...m, unread: true })), pendingQuestion],
+    };
+    await poll();
+    await read.focus();
+    await view.screenshot({ path: join(screenshots, 'offline-before-refresh-' + width + '.png') });
+    box.messages.unshift({ ...incoming, unread: true });
+    box.version = 'arrival';
+    historyVersions.length = 0;
+    otherTabReads = 1;
+    await poll();
+    assert.deepEqual(historyVersions, ['arrival', 'arrival-receipt']);
+    assert.equal(await view.inputValue('#mailSearch'), example.text);
+    assert.equal(await view.locator('#messages article').count(), 1);
+    assert.ok(await focused(read));
+    assert.equal(await read.getAttribute('data-message-id'), example.id);
+    assert.match(await view.textContent('#mailStatus'), /^200 unread · 1 need input$/);
+    assert.ok(await view.isHidden('#moreHistory'));
+    assert.ok(await view.isHidden('#historyNotice'));
+    assert.ok(await view.isHidden('#offline'));
+    assert.ok(await view.isEnabled('#alerts'));
+    await view.screenshot({ path: join(screenshots, 'offline-after-refresh-' + width + '.png') });
+
+    // Stop after a single rebuild if both snapshots expire. Keep the last
+    // complete view usable until the next normal poll.
+    box.version = 'contended';
+    historyVersions.length = 0;
+    otherTabReads = 2;
+    await poll();
+    assert.deepEqual(historyVersions, ['contended', 'contended-receipt']);
+    assert.match(await view.textContent('#historyNotice'), /History changed again/);
+    assert.ok(await view.isVisible('#historyNotice'));
+    assert.ok(await view.isHidden('#offline'));
+    assert.match(await view.textContent('#connection'), /Localhost:/);
+    assert.ok(await view.isEnabled('#alerts'));
+    assert.ok(await focused(read));
+    await view.screenshot({ path: join(screenshots, 'offline-retrying-' + width + '.png') });
+    await poll();
+    assert.ok(await view.isHidden('#historyNotice'));
+    assert.ok(await focused(read));
+    assert.match(await view.textContent('#mailStatus'), /^198 unread · 1 need input$/);
+
+    // A rejected cursor should wait for the next poll without a disconnect.
+    box.version = 'invalid-cursor';
+    historyVersions.length = 0;
+    let rejected = 0;
+    await view.route('**/api/history', (route) => {
+      rejected++;
+      return route.fulfill({ status: 400, json: { error: 'Invalid cursor' } });
+    });
+    await poll();
+    assert.equal(rejected, 1);
+    assert.ok(await view.isVisible('#historyNotice'));
+    assert.match(await view.textContent('#historyNotice'), /Could not refresh/);
+    assert.ok(await view.isHidden('#offline'));
+    assert.ok(await view.isEnabled('#alerts'));
+    assert.ok(await focused(read));
+    await view.unroute('**/api/history');
+    await poll();
+    assert.deepEqual(historyVersions, ['invalid-cursor']);
+    assert.ok(await view.isHidden('#historyNotice'));
+    disconnected = true;
+    await poll();
+    assert.ok(await view.isVisible('#offline'));
+    assert.match(await view.textContent('#connection'), /Localhost disconnected/);
+    assert.ok(await view.isVisible('header .viewerOnly'));
+    assert.ok(await view.isDisabled('#alerts'));
+    assert.ok(await view.isDisabled('#readAll'));
+    assert.ok((await view.textContent('#messages')).includes(example.text));
+    disconnected = false;
+    await poll();
+    assert.ok(await view.isHidden('#offline'));
+    assert.ok(await view.isEnabled('#alerts'));
+    assert.ok(await view.isVisible('header .viewerOnly'));
+    assert.equal(await view.evaluate(() => window.notificationAttempts), 0);
+    await view.fill('#mailSearch', '');
+    box = { alerts: true, version: 'conversation', messages: fictionalThread(example) };
+    await poll();
+    await view.locator('#threadsList button').press('Enter');
+    await checkConversation(view, width, 'offline', poll);
+    // Another viewer can exhaust the selection while this dialog is open.
+    await view.locator('#readAll').press('Enter');
+    await view.waitForSelector('#cancelReads:focus');
+    for (const entry of box.messages) entry.unread = false;
+    box.version = 'another-viewer-read';
+    await poll();
+    assert.ok(await view.isDisabled('#readAll'));
+    await view.keyboard.press('Escape');
+    await view.waitForSelector('#onlyUnread:enabled:focus');
+
+    // The same port can switch to a connected server without a network failure.
+    box = { alerts: true, version: 'before-switch', messages: fictionalThread(example) };
+    await poll();
+    assert.ok(await view.isEnabled('#readAll'));
+    const forbidden = (route) => route.fulfill({ status: 403, json: { error: 'Dashboard mode changed' } });
+    if (width === 375) {
+      await view.route('**/api/alerts', forbidden);
+      await view.click('#alerts');
+      await view.waitForSelector('#historyNotice:visible');
+      assert.ok(await view.isChecked('#alerts'));
+    } else {
+      if (width === 390) {
+        await view.click('#readAll');
+        await view.waitForSelector('#confirmReads:visible');
+      }
+      await view.route('**/api/status', forbidden);
+      await poll();
+    }
+    assert.equal(await view.locator('#confirmReads[open]').count(), 0);
+    assert.match(await view.textContent('#historyNotice'), /Reload/);
+    assert.equal(await view.locator('#connection.on').count(), 0);
+    for (const selector of ['#readAll', '#alerts', '#commitReads', '#moreHistory', '.receipt'])
+      assert.ok(await view.locator(selector).first().isDisabled(), selector);
+    assert.equal(await view.locator('#messages article').count(), 15);
+    await view.close();
+  }
+  assert.deepEqual(seen, [
+    'read', 'alerts', 'prepare', 'prepare', 'prepare',
+    'read', 'alerts', 'prepare', 'prepare', 'prepare',
+    'read', 'alerts', 'prepare', 'prepare', 'prepare', 'prepare',
+  ]);
+  assert.deepEqual(unexpected, []);
   assert.deepEqual(errors, []);
+  console.log('Captured desktop and phone dashboard screenshots with fictional history.');
   console.log(
     'Isolated UI passed: keyboard, queue, settings, start, stage timing, local checks, clarification, responsive layout, reduced motion, offline recovery, pause, resume, stop after issue, stop now',
   );
 } finally {
   await browser?.close();
+  viewer?.close();
   fixture.close();
 }

@@ -2,7 +2,27 @@
 
 Run a GitHub issue queue from a Mac. Astra checks the scope, Sol implements in a separate Git worktree, Docker runs the target project's npm scripts, and Astra reviews the result. The dashboard shows the current stage, recent actions, elapsed time, checks, review rounds and remaining weekly usage.
 
-**Already have local profiles?** Follow [Install the reviewed inbox offline](#install-the-reviewed-inbox-offline) to add the inbox and test macOS alerts. For a new project, see [Quick start with GitHub](#quick-start-with-github).
+**Already have local profiles?** [Open saved Inbox history](#view-local-inbox-history-offline) with the viewer. The separate [offline installation walkthrough](#install-the-reviewed-inbox-offline) covers the reviewed inbox patch and macOS alert tests. For a new project, see [Quick start with GitHub](#quick-start-with-github).
+
+## View local Inbox history offline
+
+From the automation installation, choose an existing profile with local delivery and Slack disabled. Both GitHub-backed local queues and activated file-based self-development profiles work. Replace `NAME` with the explicit profile name.
+
+```sh
+npm start -- --profile NAME --offline
+```
+
+Open the printed `http://127.0.0.1:PORT` address on this machine. **Offline viewing** opens Inbox on the profile's configured port. The viewer needs the saved profile and local state. It works with the target checkout missing and credentials unavailable. It never checks Git, GitHub, Projects, Slack, Codex, Docker or power, recovers runs, starts workers or delivers notifications. A **Localhost disconnected** warning means the page lost access to its local server. It retries automatically and disables writes until the server responds.
+
+**Reload required** means the server no longer accepts this view, for example after a profile or mode change on the same port. The last snapshot stays readable. Polling and writes stop until you reload. Check which server is running before reopening the page.
+
+Search the loaded messages, switch between issues and runs, or load earlier history. If another tab changes history while a page loads, the viewer rebuilds the open pages once from a fresh snapshot. If history changes again, the last complete view stays available and the next automatic refresh tries again.
+
+The viewer can save [Inbox receipts](#private-inbox) for individual messages, the displayed page or a confirmed selection across this profile. It can also change the alert preference for future runs. Both use the existing private state and writer lock. If a worker holds the lock, retry after it finishes. Reading a question leaves it pending. Replies, queue edits, service refresh and run controls require the connected dashboard.
+
+The viewer applies the same profile binding and summary filters as [Private Inbox](#private-inbox). An empty Inbox can mean the profile has no matching, readable history. Damaged, unbound or differently bound records may be omitted. Filtered titles and messages can still contain private information. Anyone with local access to the port can view history and change receipts or preferences. Keep the port private and close the tab when finished.
+
+Press **Control-C** in the launch terminal to stop the viewer. Closing the tab alone leaves the server running. To return to connected mode, restore the checkout and normal access, run `npm start -- --profile NAME` and reopen the page. Normal startup may contact services and recover interrupted work. Answer eligible questions from the connected Inbox. To undo offline preference changes, restore the checkbox before stopping. Saved receipts persist across restarts.
 
 ## Install the reviewed inbox offline
 
@@ -236,6 +256,18 @@ Reports and locks live in a private per-target directory under `~/.automated-dev
 
 ### Private Inbox
 
+Local delivery profiles without Slack have an **Inbox** on the loopback dashboard. **Issues** groups conversations across runs. **Runs** shows batch summaries. **Activity** and **Needs input** still show the latest run and current queue. Search by issue number, title, speaker, displayed text or full revision ID. Clear search to see the rest of the thread.
+
+Each conversation opens at the newest 20 matching entries. Use **Earlier messages** to go back. **Unread only** works with search in Issues and Runs. Both filters apply to loaded history. Use **Load earlier history** to extend the search in 200-entry increments. The unread and pending counts include all pages. Turn off the filter to see read questions. Replies stay in this tab through updates and return only for the same verified question. Closing or reloading the page clears unsent text.
+
+The conversation names Sol, Astra, the coordinator and the operator when local records support that attribution. Open a disclosure with Enter or Space for longer filtered text and validated revision IDs. Inbox and Activity use fixed categories for implementation and review reports. Inbox can also show a short revision, a review decision and the number of linked local checks. Missing or conflicting evidence can leave only a category. Free-form report text and check commands stay in the private records, even for older runs. **Automated approval** records a workflow verdict. Human review and separate authorization are still required for installation.
+
+Select the unread dot or checkmark labelled **Mark read** for one entry. **Mark displayed read** covers the visible conversation page. **Mark all read** shows the entire profile's unread count. Review the count and scope before confirming. This includes every issue and run, even outside search results and on pages you have never opened. Cancel or press Escape to leave receipts alone. Focus returns to **Mark all read**, or to **Unread only** if the button became unavailable during a refresh. Later arrivals stay unread. Reading leaves questions pending and preserves queue eligibility.
+
+The server keeps up to eight pending confirmations per profile viewer in memory for two minutes each. A restart, changed ownership, expiry or eviction can invalidate a selection. Refresh and select again. Receipt writes are individually durable. An interrupted write can leave some messages read. Check the remaining count and confirm a fresh selection to finish. Large histories can take longer to save.
+
+**Rollback** — After the coordinator stops the dashboard and any active work has finished, restore the previously approved viewer and reopen the tab under the normal startup procedure. Restarting discards open confirmations. Both versions use the same reports and per-message receipts. Rolling back the interface keeps completed reads. There is no bulk undo. Keep the private state directory intact.
+
 New local Inbox runs use version 1 message IDs. The runner saves each ID along with its source before attempting a notification. A run retains its ID when resumed, even though the control session changes. Each issue attempt has its own ID. Stage starts and results have separate receipts. New attempts, retries and revisions start unread, even when the clock and text match. Restoring earlier events or moving a reply from the queue into a report preserves its read state.
 
 The dashboard checks the entire selection against current history before marking anything read. Messages arriving during selection remain unread. If two copies disagree on who owns an ID, Inbox withholds the conflicting copies. Keep the private reports intact for inspection. Reading a question leaves it pending until the queue changes.
@@ -244,7 +276,7 @@ New dated archives include the run ID after the timestamp so runs started at the
 
 When importing older reports, Inbox and Activity collapse repeated copies of the same check outcome across pause and resume. The original result keeps its read receipt even if the runner advanced the fix counters before pausing. A new check after a fix, an update or in a new round gets its own entry.
 
-Local delivery profiles without Slack have an **Inbox** on the loopback dashboard. Both GitHub-backed local queues and local issue files use the same view. **Issues** groups messages across batches. Search by title, number or displayed text. Opening a search result shows matching messages, even deep in a thread. Clear the search to see the full conversation. **Runs** shows batch outcomes separately. **Activity** and **Needs input** still show the latest run and current queue. Use **Mark read** for one entry or **Mark displayed read** for the visible page. The dashboard loads 200 entries at a time. Use **Load earlier history** to extend the search window. Unread and pending counts include earlier pages. An unsent reply stays in the current tab during dashboard updates and is restored only for the same question. Closing or reloading the page clears it. Read receipts belong to the profile. A new arrival stays unread, and the question stays open until the queue changes.
+GitHub-backed local queues and local issue files use the same conversation and receipt controls.
 
 **Answer and requeue** is available while idle on a current, verifiable question. Only the safe first question line is shown. The complete handoff, including any private report after that line, is checked for changes. Answer with short plain text (up to 480 characters). Omit credentials, paths, commands, prompts and output. The dashboard rejects recognizable passwords, passcodes, PINs, authentication codes and HTTP Basic values. It also filters these from titles and summaries. The filter can reject ordinary phrases that resemble credentials. Rephrase the answer if needed. The form keeps a draft during a temporary disconnect while the same question stays open. Reloading the browser discards unsent text. The dashboard checks the pending question, issue, discussion, related scope, dependencies and queue eligibility again. If submission is interrupted, refresh and check the thread and Ready state before retrying. A local writer lock serializes queue changes with the runner. The reply and Ready state commit together. The next separately started run checks scope again and uses the private clarification as untrusted context at fresh triage. No worker starts on submit. All normal approval, review, testing and human installation gates apply. For older, changed or withheld questions, inspect the private report, update the task through its normal source and use ordinary Requeue when eligible.
 
@@ -269,5 +301,7 @@ These are disabled by default. Add the relevant object to the ignored profile an
 **GitHub Projects** uses a `project` object with `kind` (user or organization), `owner`, numeric `number`, node `id` and numeric `autoClose` workflow number. Use a private target and dedicated private project with auto-close disabled. Configure Priority options P1, P2 and P3. Status options must match [the board mapping](project-sync.mjs). Dashboard startup enables sync including writes. Only a verified move by the configured login to Ready for development after activation can add a new issue. Do not configure this integration until board writes are authorized.
 
 ## Test the runner
+
+For supervised visual review, set `AUTOMATION_TEST_SCREENSHOTS` to a separate private output directory for each revision in the isolated UI runs. Retain the fictional screenshots locally before discarding the containers. Compare matching desktop and phone dashboard views on the baseline and candidate. Review the candidate's empty and populated offline Inbox and compare each `offline-before-refresh` image with its `offline-after-refresh` partner for the same width. Check the search, focused message, pending question and connection indicator. The candidate UI suite saves images in a temporary directory when the variable is unset. See the [supervised release criteria](PLAN.md#supervised-release-criteria).
 
 Run `npm test` for the offline suites and `npm run test:ui` for an isolated headless dashboard with fictional issues. Inbox regressions use temporary state directories, fictional local and read-only queues and an injected alert sender. The UI fixture exercises keyboard use, narrow screens, offline drafts, read receipts, replies and alert settings. Native delivery requires separate authorized macOS verification. The browser test uses installed Chrome or Playwright Chromium. No target profile is needed for these suites.

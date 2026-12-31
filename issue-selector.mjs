@@ -23,10 +23,13 @@ const invalidDependency = 'Invalid dependency list. Use "Depends on #12, #13".';
 // A wrapped list is ambiguous. Reject it instead of checking only the first
 // line. Ordinary prose, headings and a new "Depends on" line are independent.
 function continuesDependency(line) {
-  const text = line.replace(/^[*_]+/, '');
+  // Ignore emphasis only when looking for ambiguous continuations. Actual
+  // declarations below must have balanced delimiters.
+  const text = line.replace(/[*_`]/g, '').trim();
   if (/^[,;]|^(?:and|or|&)$/i.test(text)) return true;
-  const ref = text.replace(/^(?:(?:and|or)\b|&)\s*/i, '').replace(/^[*_`[(<]+/, '');
-  return /^(?:[^\s/#]+\/[^\s/#]+)?#\d|^https?:\/\/\S+\/(?:issues|pull)\/\d/i.test(ref);
+  const ref = text.replace(/^(?:(?:and|or)\b|&)\s*(?:issues?\s+)?/i, '');
+  if (/^(?:[^\s/#]+\/[^\s/#]+)?#\d/.test(ref.replace(/^[[(<]+/, ''))) return true;
+  return /^(?:\[[^\]]*\]\()?[(<]*https?:\/\/\S+\/(?:issues|pull)\/\d/i.test(ref);
 }
 
 export function dependencies(body) {
@@ -36,11 +39,11 @@ export function dependencies(body) {
     const line = raw.trim().replace(/^(?:-\s*|[+*]\s+)/, '');
     if (afterDeclaration && continuesDependency(line))
       throw Error('Invalid dependency continuation. Repeat "Depends on" on each line.');
-    afterDeclaration = /^\**depends\s+on\b/i.test(line);
+    afterDeclaration = /^[*_]*depends\s+on(?=\b|_)/i.test(line);
     if (!afterDeclaration) continue;
     const declaration = line
-      .replace(/^(\*{1,2})(depends\s+on\b.*)\1(?=\.|$)/i, '$2')
-      .replace(/^(\*{1,2})(depends\s+on:?)\1/i, '$2')
+      .replace(/^(\*{1,2}|_{1,2})(depends\s+on\b.*)\1(?=\.|$|\s+related to\s)/i, '$2')
+      .replace(/^(\*{1,2}|_{1,2})(depends\s+on:?)\1/i, '$2')
       .replace(/^depends\s+on\b\s*:?/i, '')
       .trim()
       .replace(/\.$/, '');

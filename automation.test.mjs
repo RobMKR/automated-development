@@ -143,6 +143,10 @@ test('balanced dependency emphasis can end before punctuation or a related sente
     '*Depends on #3*.',
     '- **Depends on #3**. Related to #4',
     '**Depends on #3.**',
+    '**Depends on #3.** Related to #4',
+    '__Depends on #3__. Related to #4',
+    '_Depends on #3._ Related to #4',
+    '__Depends on__: #3',
     '**Depends on #3. Related to #4**',
   ]) assert.deepEqual(dependencies(line), [3], line);
   for (const suffix of ['. #4', '. Related to #4; #5', '. Related to org/repo#4', '*.', ' and #4'])
@@ -165,6 +169,9 @@ test('malformed dependency lines cannot yield even a partial list', () => {
     'Depends on #3 or #4',
     'Depends on #3, #4beta',
     'Depends on #3. Related to #5; #4',
+    '**Depends on #3.** Related to #5; #4',
+    '_Depends on #4**.',
+    '__Depends on:__ other/repo#4',
     'Depends on #3,\n#4',
     'Depends on #0',
     'Depends on #03',
@@ -191,6 +198,8 @@ test('wrapped prerequisites block selection and interrupted claims across line e
     for (const tail of [
       'and #4', ', #4', '; #4', 'AND other/repo#4', '; other/repo#4', '#4', 'or #4',
       'and **#4**', '& #4', 'and https://github.com/other/repo/issues/4', 'and' + newline + '#4',
+      '**and** #4', '_or_ other/repo#4', 'and issue #4', 'and [#4](./issue)',
+      'and [the migration](https://github.com/org/repo/issues/4)',
     ]) await assertBlockedDeclaration('Depends on #3' + newline + '  ' + tail, /Invalid dependency/);
   }
 });
@@ -208,6 +217,10 @@ test('valid local dependencies wait for every prerequisite and ignore related is
   const task = { ...issue(11), body: 'Epic #1\nDepends on #3, #4' };
   const issues = [done, open, task];
   assert.equal(select(issues).skipped[0].reason, 'Unfinished dependency #4');
+  for (const line of ['__Depends on #4__', '__Depends on:__ #4', '_Depends on_ #4']) {
+    task.body = 'Epic #1\nDepends on #3\n' + line;
+    assert.equal(select(issues).skipped[0].reason, 'Unfinished dependency #4');
+  }
   task.body = 'Epic #1\n**Depends on #3**. Related to #4';
   assert.deepEqual(select(issues).ready, [task]);
 });

@@ -26,10 +26,13 @@ function continuesDependency(line) {
   // Ignore emphasis only when looking for ambiguous continuations. Actual
   // declarations below must have balanced delimiters.
   const text = line.replace(/[*_`]/g, '').trim();
-  if (/^[,;]|^(?:and|or|&)$/i.test(text)) return true;
-  const ref = text.replace(/^(?:(?:and|or)\b|&)\s*(?:issues?\s+)?/i, '');
+  if (/^[,;]/.test(text)) return true;
+  const ref = text.replace(/^(?:(?:and|or)\b|&)\s*(?:issues?\b\s*)?/i, '');
+  if (ref !== text && (!ref || ref.startsWith('#'))) return true;
   if (/^(?:[^\s/#]+\/[^\s/#]+)?#\d/.test(ref.replace(/^[[(<]+/, ''))) return true;
-  return /^(?:\[[^\]]*\]\()?[(<]*https?:\/\/\S+\/(?:issues|pull)\/\d/i.test(ref);
+  // Check the destination of a descriptive link, including relative paths.
+  const path = ref.replace(/^\[[^\]]*\]\(\s*/, '').replace(/^[(<]+/, '');
+  return /^(?:\S*\/)?(?:issues|pull)\/\d/i.test(path);
 }
 
 export function dependencies(body) {

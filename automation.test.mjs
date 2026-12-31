@@ -154,7 +154,7 @@ test('balanced dependency emphasis can end before punctuation or a related sente
 });
 test('separate declarations, headings and ordinary prose can follow a dependency', () => {
   assert.deepEqual(dependencies('Depends on #3\nDepends on #4'), [3, 4]);
-  for (const text of ['And keep the example in #4.', 'Related to #4', '## Notes', '# Heading', 'Android support'])
+  for (const text of ['And keep the example in #4.', 'Related to #4', '## Notes', '# Heading', 'Android support', '[Docs](../guide)'])
     assert.deepEqual(dependencies('Depends on #3\n' + text), [3], text);
 });
 test('malformed dependency lines cannot yield even a partial list', () => {
@@ -200,6 +200,9 @@ test('wrapped prerequisites block selection and interrupted claims across line e
       'and **#4**', '& #4', 'and https://github.com/other/repo/issues/4', 'and' + newline + '#4',
       '**and** #4', '_or_ other/repo#4', 'and issue #4', 'and [#4](./issue)',
       'and [the migration](https://github.com/org/repo/issues/4)',
+      'and [migration](/org/repo/issues/4)', 'and [migration](../issues/4)', 'and [patch](../pull/4)',
+      'and [migration]( https://github.com/org/repo/issues/4 )',
+      'and # 4', 'and issue' + newline + '#4', 'and issues' + newline + '#4',
     ]) await assertBlockedDeclaration('Depends on #3' + newline + '  ' + tail, /Invalid dependency/);
   }
 });

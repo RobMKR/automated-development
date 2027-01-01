@@ -27,7 +27,7 @@ const now = Date.now();
 function saved() {
   return {
     config: { ...config },
-    session: 'run-1',
+    session: '55555555-1234-4321-a234-000000000001',
     protocol,
     deadline: now + 50000,
     items: [
@@ -43,7 +43,7 @@ test('control requests are scoped to a run and stop after issue never interrupts
   const r = saved();
   const ctrl = new AbortController();
   const boundary = gate(r, ctrl, io.read);
-  io.write('other', 'stop');
+  io.write(crypto.randomUUID(), 'stop');
   assert.equal(boundary(true), false);
   io.write(r.session, 'after');
   assert.equal(boundary(), false);

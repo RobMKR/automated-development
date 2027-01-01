@@ -108,14 +108,24 @@ export function acquire(control, current = () => undefined, initialize = () => {
       if (existsSync(stopFile)) unlinkSync(stopFile);
       initialize();
       // Publish the PID only when controls can target the new session.
-      writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+      const temp = lock + '.' + crypto.randomUUID();
+      try {
+        writeFileSync(temp, String(process.pid), { flag: 'wx', mode: 0o600, flush: true });
+        linkSync(temp, lock);
+      } finally {
+        if (existsSync(temp)) unlinkSync(temp);
+      }
     });
   } catch (error) {
     unlock();
     throw error;
   }
   const timer = setInterval(() => {
-    if (existsSync(stopFile) || commands.read(current()) === 'stop') control.abort(Error('Stop requested'));
+    try {
+      if (existsSync(stopFile) || commands.read(current()) === 'stop') control.abort(Error('Stop requested'));
+    } catch {
+      control.abort(Error('Unable to read run controls. Inspect the saved command.'));
+    }
   }, 1000);
   return () => {
     clearInterval(timer);

@@ -17,16 +17,14 @@ export function intentFile(dir) {
     read(id) {
       try {
         const cmd = JSON.parse(readFileSync(path, 'utf8'));
-        check(typeof cmd?.id === 'string' && cmd.id, 'Invalid saved command');
-        if (cmd.id !== id) return;
-        check(actions.has(cmd.action), 'Invalid saved command');
-        return cmd.action;
+        check(validId(cmd?.id) && actions.has(cmd.action), 'Invalid saved command');
+        if (cmd.id === id) return cmd.action;
       } catch (e) {
         if (e.code !== 'ENOENT') throw e;
       }
     },
     write(id, action) {
-      check(id && actions.has(action), 'Invalid run command');
+      check(validId(id) && actions.has(action), 'Invalid run command');
       const tmp = path + '.' + process.pid;
       writeFileSync(tmp, JSON.stringify({ id, action }), { mode: 0o600 });
       renameSync(tmp, path);
@@ -180,6 +178,9 @@ function validItem(item, last, config) {
 // Dashboard and runner share the same admission rules. A missing file is
 // idle. A malformed report must never be treated as a missing file.
 export function checkpointStatus(report, live, read, now = Date.now()) {
+  // Even a new session will poll the same control file. Reject damage now,
+  // while a well-formed command belonging to an older session is harmless.
+  if (report === undefined || report?.finished !== undefined) read(undefined);
   if (report === undefined) return controlStatus(undefined, live, read, now);
   check(report && timestamp(report.started) && Array.isArray(report.items), 'Invalid saved run');
   const start = Date.parse(report.started);

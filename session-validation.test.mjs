@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { settings } from './settings.mjs';
-import { checkpointKey, checkpointStatus, gate } from './run-controls.mjs';
+import { statePath } from './profile.mjs';
+import { createHash } from 'node:crypto';
+import { checkpointKey, checkpointStatus, controlStatus, gate } from './run-controls.mjs';
 import { options } from './options.mjs';
 import { checkLaunch } from './runner.mjs';
 import { localDashboard } from './dashboard.mjs';
@@ -203,7 +205,7 @@ test('writer lock serializes admission and a crash on either side of rename cann
     fs.mkdirSync(stateDir, { recursive: true });
     const { phase, report, config } = JSON.parse(fs.readFileSync(0, 'utf8'));
     const file = join(stateDir, 'latest.json');
-    if (phase === 'setup') {
+    if (phase === 'setup' || phase === 'pid') {
       fs.writeFileSync(file, JSON.stringify(report));
       commands.write(report.session, 'after');
     }
@@ -224,11 +226,20 @@ test('writer lock serializes admission and a crash on either side of rename cann
       assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(bad));
       fs.writeFileSync(file, prior);
     } else if (phase === 'replay') {
+      assert.equal(fs.existsSync(join(stateDir, 'runner.lock')), false);
       const current = lastRun();
       assert.notEqual(current.session, report.session);
       assert.equal(current.stopAfterIssue, true);
       assert.throws(admit, /changed/);
     } else {
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (path, ...args) => {
+        if (phase === 'pid' && path.startsWith(join(stateDir, 'runner.lock'))) {
+          fs.openSync(path, 'wx');
+          process.exit(73);
+        }
+        return write(path, ...args);
+      };
       const rename = fs.renameSync;
       fs.renameSync = (src, dest) => {
         assert.equal(dest, file);
@@ -238,7 +249,7 @@ test('writer lock serializes admission and a crash on either side of rename cann
         if (phase === 'before') process.exit(71);
         if (phase === 'failure') throw Error('simulated write failure');
         rename(src, dest);
-        process.exit(72);
+        if (phase !== 'pid') process.exit(72);
       };
       syncBuiltinESMExports();
       assert.throws(admit, /simulated write failure/);
@@ -251,7 +262,8 @@ test('writer lock serializes admission and a crash on either side of rename cann
   const report = saved();
   report.items.push(selected);
   const config = request(report, 'resume', () => 'after');
-  for (const [phase, expected] of [['setup', 0], ['failure', 0], ['before', 71], ['after', 72], ['replay', 0]]) {
+  for (const [phase, expected] of [['setup', 0], ['failure', 0], ['before', 71], ['after', 72],
+    ['replay', 0], ['pid', 73], ['replay', 0]]) {
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
       cwd: import.meta.dirname, env: { HOME: home, NODE_TEST_CONTEXT: 'child-v8' },
       input: JSON.stringify({ phase, report, config }), encoding: 'utf8', timeout: 10000,
@@ -299,4 +311,88 @@ test('private session saves retain Inbox identity, reject stale control and keep
     encoding: 'utf8', timeout: 10000,
   });
   assert.equal(child.status, 0, child.stderr);
+});
+
+test('damaged controls block Start before persistence and abort polling without crashing', (t) => {
+  const probe = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import { join } from 'node:path';
+    import { once } from 'node:events';
+    import { fixture, stateDir } from './settings.mjs';
+    import { beginLaunch, checkLaunch } from './runner.mjs';
+    import { commands } from './reporter.mjs';
+    import { options } from './options.mjs';
+    assert(fixture && stateDir.startsWith(process.env.HOME + '/'));
+    fs.mkdirSync(stateDir, { recursive: true });
+    const file = join(stateDir, 'latest.json');
+    const intent = join(stateDir, 'control.json');
+    const controller = new AbortController();
+    const config = options(['--draft-only']);
+    const admit = () => beginLaunch(config, controller);
+    const finished = checkLaunch(config, undefined);
+    finished.finished = new Date().toISOString();
+    for (const history of [undefined, JSON.stringify(finished)]) {
+      if (history) fs.writeFileSync(file, history);
+      for (const damage of ['{', '{}', JSON.stringify({ id: finished.session })]) {
+        fs.writeFileSync(intent, damage);
+        assert.throws(admit, /command|JSON/);
+        if (history) assert.equal(fs.readFileSync(file, 'utf8'), history);
+        else assert.equal(fs.existsSync(file), false);
+      }
+    }
+    commands.write(finished.session, 'stop');
+    const next = admit();
+    try {
+      assert.equal(commands.read(next.report.session), undefined);
+      fs.writeFileSync(intent, '{}');
+      await once(controller.signal, 'abort');
+      assert.match(controller.signal.reason.message, /read run controls/);
+    } finally {
+      next.release();
+    }
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
+    cwd: import.meta.dirname, env: { HOME: disposable(t), NODE_TEST_CONTEXT: 'child-v8' },
+    encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(child.status, 0, child.stderr);
+});
+
+test('CLI pins Resume before origin inspection and passes only the original selector to a stub', (t) => {
+  const root = realpathSync(disposable(t));
+  const profile = { ...settings, checkout: root };
+  const home = join(root, '.automated-development', basename(statePath(profile)));
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(root, '.profiles'));
+  writeFileSync(join(root, '.profiles', 'sample.json'), JSON.stringify(profile));
+  for (const file of readdirSync(import.meta.dirname)) {
+    if (file === 'runner.mjs' || file.endsWith('.test.mjs')) continue;
+    if (file.endsWith('.mjs') || file === 'config.json')
+      copyFileSync(join(import.meta.dirname, file), join(root, file));
+  }
+  // No real runner or service binaries in the disposable CLI installation.
+  writeFileSync(join(root, 'runner.mjs'), 'console.log(JSON.stringify(process.argv.slice(2)));');
+  writeFileSync(join(root, 'git'), `#!/bin/sh
+case "$1" in
+  rev-parse) printf 'null' > "$SAVED"; printf '%s\\n' "$PWD" ;;
+  remote) printf '%s\\n' "https://github.com/${profile.repo}.git" ;;
+  *) exit 9 ;;
+esac
+`, { mode: 0o700 });
+  const file = join(home, 'latest.json');
+  const report = saved();
+  report.binding = createHash('sha256').update(JSON.stringify(profile)).digest('hex');
+  const expected = checkpointKey(controlStatus(report, false, none, now));
+  const cli = (...flags) => spawnSync(process.execPath, ['cli.mjs', 'runner', '--profile', 'sample', ...flags], {
+    cwd: root, encoding: 'utf8', timeout: 10000, env: { HOME: root, PATH: root, SAVED: file },
+  });
+  writeFileSync(file, JSON.stringify(report));
+  assert.match(cli('--resume', '--slack').stderr, /saved settings/);
+  const dispatched = cli('--resume');
+  assert.equal(dispatched.status, 0, dispatched.stderr);
+  assert.deepEqual(JSON.parse(dispatched.stdout.trim().split('\n').at(-1)), [
+    '--resume', '--checkpoint', expected,
+  ]);
+  assert.match(cli('--resume').stderr, /Invalid saved run/);
 });

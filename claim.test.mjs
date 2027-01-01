@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { cached, editQueue } from './dashboard.mjs';
 import { Github, account } from './github.mjs';
 import { LocalQueue } from './local-queue.mjs';
 import { eligibility, prefix } from './issue-selector.mjs';
@@ -164,13 +165,42 @@ test('a changed prerequisite blocks even the cleanup of a half-written transitio
   assert.deepEqual(f.actions, []);
 });
 
-test('owner cleanup of Needs Input is a valid Ready transition', async () => {
-  const f = fixture();
-  f.event('unlabeled', 'needs-input');
-  const report = await f.selected();
-  await assert.rejects(f.resume(report.items[0]), /fixture reached worker boundary/);
-  assert.deepEqual(f.actions, ['create', 'triage']);
-});
+for (const from of ['blocked', 'needs-input']) {
+  test('owner dashboard retry from ' + from + ' remains authorized through triage', async () => {
+    const f = fixture();
+    f.task.labels[1] = label(from);
+    f.events.length = 0;
+    f.event('labeled', from);
+    const api = f.gh.api;
+    f.gh.api = async (path, method, body) => {
+      if (method === 'POST') {
+        assert.equal(path, 'issues/1/labels');
+        assert.deepEqual(body.labels, [prefix + 'ready']);
+        f.task.labels.push(label('ready'));
+        f.event('labeled', 'ready');
+      } else {
+        assert.equal(method, 'DELETE');
+        assert.equal(path, 'issues/1/labels/automation%3A' + from);
+        f.task.labels.splice(1, 1);
+        f.event('unlabeled', from);
+      }
+    };
+    const history = new Map([[1, { number: 1, stage: 'triage', status: from }]]);
+    await editQueue(f.gh, cached(1000, f.gh.issues), 'queue', { number: 1, from }, () => history);
+    f.gh.api = api;
+    const report = await f.selected();
+    const cleanup = f.events.at(-1);
+    cleanup.actor.login = 'other';
+    await assert.rejects(f.resume(clone(report.items[0])), /Queue label/);
+    cleanup.actor.login = account;
+    f.event('unlabeled', from);
+    await assert.rejects(f.resume(clone(report.items[0])), /Queue label/);
+    f.events.pop();
+    assert.deepEqual(f.writes, []);
+    await assert.rejects(f.resume(report.items[0]), /fixture reached worker boundary/);
+    assert.deepEqual(f.actions, ['create', 'triage']);
+  });
+}
 
 test('check again after writing Running and immediately before triage', async () => {
   for (const duringCreate of [false, true]) {

@@ -163,9 +163,11 @@ export class Github {
     );
     const start = events.findLastIndex((e) => e.event === 'labeled' && e.label.name === prefix + 'ready');
     const expected = ['labeled:ready'];
-    // Answering a question also removes Needs Input after adding Ready.
-    if (events[start + 1]?.event === 'unlabeled' && events[start + 1].label.name === prefix + 'needs-input')
-      expected.push('unlabeled:needs-input');
+    // Dashboard retries remove the prior status immediately after adding Ready.
+    const cleanup = events[start + 1];
+    const prior = cleanup?.label.name.slice(prefix.length);
+    if (cleanup?.event === 'unlabeled' && ['needs-input', 'blocked'].includes(prior))
+      expected.push('unlabeled:' + prior);
     if (phase !== 'ready') expected.push('labeled:running');
     if (phase === 'running') expected.push('unlabeled:ready');
     const tail = events.slice(start);

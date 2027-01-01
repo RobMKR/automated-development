@@ -1,3 +1,5 @@
+import { requireClaim } from './check.mjs';
+import { createHash } from 'node:crypto';
 import {
   readFileSync,
   writeFileSync,
@@ -56,8 +58,23 @@ export class LocalQueue extends Github {
     throw Error('Local mode needs no GitHub labels');
   }
   async requireLabels() {}
-  async queuedByOwner(n) {
-    check(names(await this.issue(n)).includes(prefix + 'ready'), 'Missing local queue authorization');
+  // Bind the approval and any reply together. Legacy Ready files lack an
+  // approval ID, so bind them to the original file until the next rename.
+  readyIdentity(n, record) {
+    const hash = createHash('sha256').update(JSON.stringify(record));
+    if (!record.approvalId) {
+      const { dev, ino, birthtimeNs, ctimeNs } = lstatSync(this.file(n), { bigint: true });
+      hash.update([dev, ino, birthtimeNs, ctimeNs].join(':'));
+    }
+    return hash.digest('hex');
+  }
+  async queuedByOwner(n, phase = 'ready') {
+    const record = this.record(n);
+    requireClaim(record.state === phase && (!record.reply || record.reply.binding === fingerprint),
+      'Missing local queue authorization');
+    if (phase === 'ready') return this.readyIdentity(n, record);
+    check(['running', 'blocked'].includes(phase) && record.authorization, 'Unbound local claim');
+    return record.authorization;
   }
   record(n) {
     return JSON.parse(readFileSync(this.file(n), 'utf8'));
@@ -73,9 +90,16 @@ export class LocalQueue extends Github {
       const { reply } = this.record(n);
       check(!reply || reply.binding === fingerprint, 'Private clarification belongs to another profile');
     }
+    if (expected === 'ready' && transition.authorization)
+      check(transition.authorization === this.readyIdentity(n, this.record(n)), 'Local queue authorization changed');
     if (next) {
       // Commit the private reply and the ready label with one rename.
       const record = { state: next };
+      if (next === 'ready') record.approvalId = crypto.randomUUID();
+      if (expected === 'ready' && ['running', 'blocked'].includes(next)) {
+        check(transition.authorization, 'Missing local claim authorization');
+        record.authorization = transition.authorization;
+      }
       if (next === 'needs-input' && transition.question) record.question = transition.question;
       if (transition.reply) {
         check(

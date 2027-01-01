@@ -7,7 +7,7 @@ import { settings, fingerprint } from './settings.mjs';
 import { FileQueue } from './local-queue.mjs';
 import { issueView, editQueue } from './dashboard.mjs';
 import { work, reportSaver } from './runner.mjs';
-import { processIssue } from './workflow.mjs';
+import { captureClaim, processIssue } from './workflow.mjs';
 import { options } from './options.mjs';
 import { archiveName, newLocalRun } from './message-ids.mjs';
 import { persist } from './reporter.mjs';
@@ -106,6 +106,7 @@ function fixture(t, reviews, checks = [], stable = false) {
   }
   async function step(report, boundary) {
     const item = report.items[0] ??= { number: 1, stage: 'claim', status: 'running' };
+    item.claim ??= await captureClaim(gh, await gh.issue(item.number));
     await processIssue(item, await gh.issue(item.number), {
       config, gh, workspace, worker, save: saver(report), refresh: async () => {}, boundary: () => boundary?.(item),
     });
@@ -316,6 +317,7 @@ test('dispatches reserved before a crash count toward the worker ceiling', async
   for (let i = 0; i < limits.calls; i++) {
     const current = i ? f.load() : report;
     const item = current.items[0] ??= { number: 1, stage: 'claim', status: 'running' };
+    item.claim ??= await captureClaim(f.gh, await f.gh.issue(1));
     await assert.rejects(processIssue(item, await f.gh.issue(1), {
       config: f.config, gh: f.gh, workspace: f.workspace, save: f.saver(current),
       worker() {
@@ -664,3 +666,40 @@ test('the newer open budget survives a rebuild with reversed tied archives', asy
   assert.equal(recovered.open[0].evidence, 'attempt 2');
   assert.equal(recovered.generation, 3);
 });
+
+for (const stage of ['guard-rejected', 'architecture']) {
+  test('an interrupted ' + stage + ' refusal cannot block a replacement Ready entry', async (t) => {
+    const f = fixture(t, ['restore'], [], true);
+    if (stage === 'architecture') {
+      f.config.maxRounds = 1;
+      await f.queue(1);
+      await f.run();
+    }
+    await f.queue(2, 1);
+    const report = f.fresh();
+    report.items.push({ number: 2, stage: 'claim', status: 'running' });
+    const original = f.gh.setState.bind(f.gh);
+    const handoff = f.gh.handoff.bind(f.gh);
+    const crash = () => { throw Error('interrupted refusal'); };
+    // Stop before the first handoff, or after persisting the label transition.
+    if (stage === 'guard-rejected') f.gh.handoff = crash;
+    else f.gh.setState = crash;
+    await assert.rejects(f.step(report), /interrupted refusal/);
+    const saved = f.load();
+    const item = saved.items[0];
+    assert.equal(item.checkpoint.step, stage);
+    assert.equal(!!item.checkpoint.transition, stage === 'architecture');
+    const calls = f.calls.length;
+    f.gh.setState = original;
+    await original(2, null, 'ready');
+    await original(2, 'ready', null);
+    const replacement = f.gh.record(2);
+    let posts = 0;
+    f.gh.handoff = (...args) => { posts++; return handoff(...args); };
+    await assert.rejects(f.step(saved), /authorization changed/);
+    assert.equal(posts, 0);
+    assert.deepEqual(f.gh.record(2), replacement);
+    assert.equal(f.calls.length, calls);
+    assert.equal(item.path, undefined);
+  });
+}

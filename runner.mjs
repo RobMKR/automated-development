@@ -1,5 +1,6 @@
 import { identified, newLocalRun } from './message-ids.mjs';
 import { architectureReview, localInbox, localSave } from './inbox.mjs';
+import { ClaimRefused } from './check.mjs';
 import { client } from './local-queue.mjs';
 import { settings, fingerprint } from './settings.mjs';
 import { spawn } from 'node:child_process';
@@ -11,7 +12,7 @@ import { usageClient, readPower, selectModels, monitor } from './budget-monitor.
 import { Github, check, web } from './github.mjs';
 import { Workspace } from './workspace.mjs';
 import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
-import { claimDigest, processIssue } from './workflow.mjs';
+import { captureClaim, claimDigest, processIssue } from './workflow.mjs';
 import { recordActivity, worker } from './worker.mjs';
 import { names, prefix, eligibility, select } from './issue-selector.mjs';
 import { controlStatus, gate, protocol, resumeReport, unfinished } from './run-controls.mjs';
@@ -72,7 +73,8 @@ export async function work(
   const models = selectModels(await usage.models());
   report.models = models;
   const budget = monitor(usage, config, control, report, save);
-  const attempted = new Set(report.items.map((i) => i.number));
+  const refused = (report.skipped ?? []).filter((row) => row.claimRefused);
+  const attempted = new Set([...report.items, ...refused].map((i) => i.number));
   const boundary = gate(report, control, read);
   let pending = unfinished(report);
   try {
@@ -115,15 +117,18 @@ export async function work(
       if (pending) {
         item = pending;
         issue = await gh.issue(item.number);
-        if (item.stage === 'claim' && !item.checkpoint?.scope)
-          check(item.claim === claimDigest(issue), 'Missing or changed claim. Inspect the saved run.');
+        if (['claim', 'triage'].includes(item.checkpoint?.step ?? 'claim'))
+          check(
+            item.claim?.issue === claimDigest(issue) && item.claim.scope && item.claim.authorization,
+            'Missing or changed claim. Inspect the saved run.',
+          );
         item.status = 'running';
         delete item.reason;
         item.activity = null;
         pending = undefined;
       } else {
         const { ready, skipped } = select(withRebases(await gh.issues()), attempted, config.order);
-        report.skipped = skipped;
+        report.skipped = [...refused, ...skipped];
         if (!ready.length) return 'Queue exhausted';
         await refresh(true);
         if (boundary(true)) return 'Stopped after issue';
@@ -134,14 +139,22 @@ export async function work(
           issue = await gh.issue(item.number);
           if (boundary(true)) return 'Stopped after issue';
           recovering = true;
-        } else
-          item = {
-            number: issue.number,
-            title: issue.title,
-            status: 'running',
-            stage: 'claim',
-            claim: claimDigest(issue),
-          };
+        } else {
+          let claim;
+          try {
+            claim = await captureClaim(gh, issue);
+          } catch (error) {
+            control.signal.throwIfAborted();
+            if (!(error instanceof ClaimRefused)) throw error;
+            const row = { number: issue.number, reason: error.message, claimRefused: true };
+            refused.push(row);
+            report.skipped.push(row);
+            save();
+            continue;
+          }
+          if (boundary(true)) return 'Stopped after issue';
+          item = { number: issue.number, title: issue.title, status: 'running', stage: 'claim', claim };
+        }
         report.items.push(item);
       }
       save([], { restoring: recovering });
@@ -159,6 +172,9 @@ export async function work(
           refresh,
           save,
           boundary,
+          onClaimPending() {
+            verified = false;
+          },
           onVerified() {
             verified = true;
           },

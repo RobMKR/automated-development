@@ -1,9 +1,10 @@
+import { requireClaim } from './check.mjs';
 import { questionKey, prose } from './inbox.mjs';
 import { fingerprint, settings } from './settings.mjs';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
-import { names, prefix, dependencies, priority, relatedPull } from './issue-selector.mjs';
+import { names, prefix, dependencies, priority, relatedPull, taskReason, completedDependency } from './issue-selector.mjs';
 
 import { blockerContext, HistoryConflict, openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
 
@@ -30,18 +31,20 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 async function context(gh, issue, cutoff) {
   const parent = Number(issue.body?.match(/^Epic #(\d+)/)?.[1]);
   const related = [];
-  for (const n of [parent, ...dependencies(issue.body)].filter(Boolean)) {
+  const required = new Set(dependencies(issue.body));
+  for (const n of new Set([parent, ...required].filter(Boolean))) {
     const i = await gh.issue(n);
+    if (required.has(n))
+      requireClaim(completedDependency(issue.number, n, i), 'Unfinished dependency #' + n);
+    requireClaim(i?.number === n && !i.pull_request, 'Invalid related issue #' + n);
     if (cutoff) check(Date.parse(i.updated_at) < cutoff, `Related issue #${n} changed since triage`);
-    if (n !== parent)
-      check(i.state === 'closed' && i.state_reason === 'completed', 'Unfinished dependency #' + n);
     related.push({ ...record(i), comments: (await gh.comments(n)).map(comment) });
   }
   return { issue: record(issue), comments: (await gh.comments(issue.number)).map(comment), related };
 }
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-export const claimDigest = (issue) => digest(record(issue));
+export const claimDigest = (issue) => digest([issue.node_id, issue.id, issue.created_at, record(issue)]);
 
 export async function scopeSnapshot(gh, issue, item, cutoff) {
   const data = await context(gh, issue, cutoff);
@@ -57,6 +60,60 @@ export async function scopeSnapshot(gh, issue, item, cutoff) {
   return { data, hash: digest(data) };
 }
 
+// Persist the whole selection before the first durable pickup event. Never
+// reconstruct a missing binding from whatever happens to be Ready on resume.
+export async function captureClaim(gh, issue) {
+  const reason = taskReason(issue);
+  requireClaim(!reason, reason);
+  const authorization = await gh.queuedByOwner(issue.number);
+  check(typeof authorization === 'string' && authorization, 'Missing queue authorization');
+  const { hash } = await scopeSnapshot(gh, issue, { handoffs: [] });
+  return { issue: claimDigest(issue), scope: hash, authorization };
+}
+
+// File-based review limits can refuse a pickup while it is still Ready.
+// These refusals own the same authorization as a Ready -> Running transition.
+function refusingClaim(gh, item) {
+  const step = item.checkpoint.step;
+  return gh.localIssues && (step === 'guard-rejected' || (step === 'architecture' && !item.path));
+}
+
+async function verifyClaim(gh, item, issue, hash) {
+  const { number, claim, checkpoint: cp } = item;
+  check(issue.number === number && claim?.issue === claimDigest(issue) && claim.scope === hash,
+    'Missing or changed claim. Inspect the saved run.');
+  const refusing = refusingClaim(gh, item);
+  const target = refusing ? 'blocked' : 'running';
+  const flags = names(issue).filter((name) => name.startsWith(prefix)).sort();
+  const phase = same(flags, [prefix + 'ready']) ? 'ready'
+    : same(flags, [prefix + target]) ? target
+    : !gh.local && same(flags, [prefix + 'ready', prefix + 'running']) ? 'both' : null;
+  if (cp.transition) {
+    check((cp.step === 'claim' || refusing) && cp.transition.from === 'ready' && cp.transition.to === target &&
+      cp.transition.authorization === claim.authorization && (!item.label || item.label === 'ready') &&
+      phase, 'Invalid interrupted claim');
+  } else {
+    check(phase && phase === (item.label ?? 'ready') && phase !== 'both' &&
+      (cp.step !== 'triage' || phase === 'running'), 'Queue status changed before claim');
+  }
+  // Only a verified transition may stand in for the original Ready label.
+  const labels = issue.labels.filter((label) => !label.name.startsWith(prefix));
+  const reason = taskReason({ ...issue, labels: [...labels, { name: prefix + 'ready' }] });
+  requireClaim(!reason, reason);
+  check(claim.authorization && await gh.queuedByOwner(number, phase) === claim.authorization,
+    'Queue authorization changed before claim');
+  return phase;
+}
+
+async function recheckClaim(gh, item) {
+  const issue = await gh.issue(item.number);
+  const { hash } = await scopeSnapshot(gh, issue, item);
+  const pulls = await gh.list('pulls?state=open');
+  check(!pulls.some((p) => relatedPull(item.number, p) || (item.branch && p.head?.ref === item.branch)),
+    'Existing related PR before claim');
+  return verifyClaim(gh, item, issue, hash);
+}
+
 // Each step records its next operation before yielding. A restart never
 // derives authority from a board position, a branch name or a stage label.
 export async function processIssue(item, issue, ctx) {
@@ -64,6 +121,7 @@ export async function processIssue(item, issue, ctx) {
   const n = item.number;
   const recovering = !!item.checkpoint;
   const cp = (item.checkpoint ??= { step: 'claim' });
+  const pickup = cp.step === 'claim' || cp.step === 'triage' || refusingClaim(gh, item);
   item.handoffs ??= [];
   item.priority = priority(issue)[0];
   item.url = gh.localIssues ? 'local issue #' + n : web + '/issues/' + n;
@@ -74,8 +132,11 @@ export async function processIssue(item, issue, ctx) {
   const state = async (target) => {
     if (item.label === target) return;
     cp.transition = { from: item.label ?? 'ready', to: target };
+    const takingClaim = cp.transition.from === 'ready' && (cp.step === 'claim' || refusingClaim(gh, item));
+    if (takingClaim) cp.transition.authorization = item.claim.authorization;
     if (target === 'needs-input' && gh.local) cp.transition.question = questionKey(item);
     save();
+    if (takingClaim) check(await recheckClaim(gh, item) === 'ready', 'Queue changed before claim');
     await gh.setState(n, target, cp.transition.from, undefined, cp.transition);
     item.label = target;
     delete cp.transition;
@@ -100,7 +161,7 @@ export async function processIssue(item, issue, ctx) {
       delete cp.post;
       save();
     }
-    if (cp.transition) {
+    if (cp.transition && !pickup) {
       item.label = await gh.reconcileLabel(n, cp.transition);
       delete cp.transition;
       save();
@@ -154,7 +215,13 @@ export async function processIssue(item, issue, ctx) {
 
   const { data, hash } = await scopeSnapshot(gh, issue, item);
   check(!cp.scope || cp.scope === hash, 'Scope, prerequisites or discussion changed since checkpoint');
-  const claiming = cp.step === 'claim' && (!item.label || item.label === 'ready');
+  let claiming = false;
+  if (pickup) {
+    const fresh = await gh.issue(n);
+    check(same(record(fresh), data.issue), 'Issue changed before claim');
+    const phase = await verifyClaim(gh, item, fresh, hash);
+    claiming = phase === 'ready';
+  }
   if (gh.local && claiming && gh.record) {
     const { reply } = gh.record(n);
     check(!reply || reply.binding === fingerprint, 'Private clarification belongs to another profile');
@@ -170,7 +237,8 @@ export async function processIssue(item, issue, ctx) {
       delete item.reply;
       // Under the runner's writer lock, cancel only an unclaimed Ready entry.
       // Normal removal archives the reply and requires a fresh explicit queue.
-      if (gh.local && claiming) await gh.setState(n, null, 'ready');
+      if (gh.local && claiming)
+        await gh.setState(n, null, 'ready', undefined, { authorization: item.claim.authorization });
       throw Error('Private clarification no longer matches the original scope');
     }
   }
@@ -192,22 +260,14 @@ export async function processIssue(item, issue, ctx) {
       existing.map((p) => p.html_url).join(' ') +
       '. Resume manually to preserve review history',
   );
-  if (claiming) {
-    const fresh = await gh.issue(n);
-    check(
-      fresh.number === n &&
-        fresh.state === 'open' &&
-        !fresh.pull_request &&
-        same(record(fresh), data.issue) &&
-        (!item.claim || item.claim === claimDigest(fresh)),
-      'Issue changed before claim',
-    );
-  }
-  if (claiming || !cp.authorized) {
-    await gh.queuedByOwner(n);
-    cp.authorized = true;
+  if (pickup && cp.transition) {
+    await recheckClaim(gh, item);
+    item.label = await gh.reconcileLabel(n, cp.transition);
+    delete cp.transition;
     save();
   }
+  if (!pickup && !cp.authorized) await gh.queuedByOwner(n);
+  cp.authorized = true;
   const scope = async () => {
     const current = await gh.issue(n);
     check(
@@ -254,7 +314,9 @@ export async function processIssue(item, issue, ctx) {
       await gh.verifyDiscussion(item, cp.step === 'merge');
     }
   }
-  ctx.onVerified?.();
+  // Do not let the runner publish a blocker or retire a transition if we
+  // lose authority between changing labels and starting the first worker.
+  if (!pickup) ctx.onVerified?.();
   let guard;
   if (gh.localIssues) {
     if (cp.step !== 'guard-rejected') {
@@ -275,6 +337,7 @@ export async function processIssue(item, issue, ctx) {
       }
     }
     if (cp.step === 'guard-rejected') {
+      await recheckClaim(gh, item);
       item.reason = cp.refusal;
       await post('Coordinator', 'BLOCKED', 'Inspect local review history before retrying.');
       await state('blocked');
@@ -293,8 +356,10 @@ export async function processIssue(item, issue, ctx) {
     item.stage = stage;
     item.activity = null;
     save([], { beginExecution: true });
-    await scope();
-    if (item.reply && stage === 'triage') await related();
+    if (stage === 'triage') {
+      await recheckClaim(gh, item);
+      ctx.onVerified?.();
+    } else await scope();
     const inherited = guard?.open.length && ['implement', 'fix', 'review'].includes(stage)
       ? blockerContext(guard) : undefined;
     // Reserve the invocation in the checkpoint before starting any process.
@@ -389,6 +454,7 @@ export async function processIssue(item, issue, ctx) {
     switch (cp.step) {
       case 'architecture': {
         check(guard?.decision && guard.stop, 'Missing review stop');
+        if (refusingClaim(gh, item)) await recheckClaim(gh, item);
         item.reason = stopReview(guard, guard.stop, item);
         if (cp.emitArchitecture) await post('Coordinator', 'BLOCKED', item.reason);
         await state('blocked');
@@ -398,7 +464,9 @@ export async function processIssue(item, issue, ctx) {
         return;
       }
       case 'claim':
+        ctx.onClaimPending?.();
         await state('running');
+        await recheckClaim(gh, item);
         if (!item.path) await workspace.create(item);
         next('triage');
         break;

@@ -11,7 +11,7 @@ import { remaining, monitor, selectModels, parsePower, checkPower } from './budg
 import { slack, slackTeam, slackChannel, provisionEnv, readSlackSettings, sendThread } from './reporter.mjs';
 import { slackThreads, threadMessage } from './slack-threads.mjs';
 import { passedLocally, Github, verifyPR, verifyVerdict, cleanReport, web, repo } from './github.mjs';
-import { processIssue } from './workflow.mjs';
+import { captureClaim, processIssue } from './workflow.mjs';
 import { reportSaver, restoreReview } from './runner.mjs';
 import { allowedFile } from './workspace.mjs';
 import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
@@ -457,7 +457,7 @@ function fixture(verdicts, autoMerge = true, maxRounds = config.maxRounds) {
   gh.issue = async (n) => (n === 11 ? structuredClone(i) : { ...issue(4), title: '[Epic] Parent' });
   gh.comments = async (n) => notes.filter((c) => c.n === n);
   gh.list = async () => [];
-  gh.queuedByOwner = async () => {};
+  gh.queuedByOwner = async () => 'github:1';
   gh.setState = async (n, next) => {
     i.labels.splice(1);
     if (next) i.labels.push({ name: 'automation:' + next });
@@ -559,8 +559,9 @@ function fixture(verdicts, autoMerge = true, maxRounds = config.maxRounds) {
       report: 'Stage evidence',
     };
   };
-  const start = (hooks = {}) =>
-    processIssue(item, structuredClone(i), {
+  const start = async (hooks = {}) => {
+    item.claim ??= await captureClaim(gh, i);
+    return processIssue(item, structuredClone(i), {
       gh,
       workspace,
       worker,
@@ -569,6 +570,7 @@ function fixture(verdicts, autoMerge = true, maxRounds = config.maxRounds) {
       save() {},
       ...hooks,
     });
+  };
   return { start, item, calls, commits, notes, gh, workspace, advance, tested, reviews, fixes };
 }
 test('Astra → Sol → changes → fixes → fresh approval → one SHA-pinned merge', async () => {

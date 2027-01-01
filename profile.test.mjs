@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalQueue } from './local-queue.mjs';
-import { processIssue } from './workflow.mjs';
+import { captureClaim, processIssue } from './workflow.mjs';
 import { settings } from './settings.mjs';
 import { location, realRemote, repository, statePath, planChecks, validate } from './profile.mjs';
 
@@ -50,6 +50,9 @@ test('test commands come from target scripts', () => {
 test('local-only handoffs run checks, fix and re-review without a PR, write API, or merge', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'queue-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const strict = settings.strict;
+  settings.strict = false;
+  t.after(() => { settings.strict = strict; });
   const gh = new LocalQueue(undefined, dir);
   await assert.rejects(gh.api('pulls', 'POST'), /cannot write/);
   const raw = {
@@ -64,7 +67,7 @@ test('local-only handoffs run checks, fix and re-review without a PR, write API,
   gh.list = async () => [];
   assert.deepEqual((await gh.issue(11)).labels, []);
   await gh.setState(11, 'ready', null);
-  const item = { number: 11 };
+  const item = { number: 11, claim: await captureClaim(gh, await gh.issue(11)) };
   const calls = [];
   const tested = [];
   const workspace = {

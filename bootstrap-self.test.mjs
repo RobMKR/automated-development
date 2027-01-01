@@ -26,7 +26,7 @@ import { options } from './options.mjs';
 import { protocol } from './run-controls.mjs';
 import { FileQueue, LocalQueue } from './local-queue.mjs';
 import { claimWriter } from './reporter.mjs';
-import { processIssue } from './workflow.mjs';
+import { captureClaim, processIssue } from './workflow.mjs';
 
 const self = {
   ...settings,
@@ -371,11 +371,12 @@ test('local candidate reaches human review after both checks and cannot publish'
     },
   };
   const queued = await gh.issue(7);
+  const claim = await captureClaim(gh, queued);
   issue.state = 'closed';
-  await assert.rejects(processIssue({ number: 7 }, queued, ctx), /before claim/);
+  await assert.rejects(processIssue({ number: 7, claim }, queued, ctx), /before claim/);
   assert.deepEqual(stages, []);
   issue.state = 'open';
-  const item = { number: 7 };
+  const item = { number: 7, claim };
   await processIssue(item, queued, ctx);
   assert.deepEqual(stages, ['triage', 'implement', 'test', 'test:ui', 'review']);
   assert.equal(item.status, 'human-review');

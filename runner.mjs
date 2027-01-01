@@ -11,7 +11,7 @@ import { usageClient, readPower, selectModels, monitor } from './budget-monitor.
 import { Github, check, web } from './github.mjs';
 import { Workspace } from './workspace.mjs';
 import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
-import { claimDigest, processIssue } from './workflow.mjs';
+import { captureClaim, claimDigest, processIssue } from './workflow.mjs';
 import { recordActivity, worker } from './worker.mjs';
 import { names, prefix, eligibility, select } from './issue-selector.mjs';
 import { controlStatus, gate, protocol, resumeReport, unfinished } from './run-controls.mjs';
@@ -115,8 +115,11 @@ export async function work(
       if (pending) {
         item = pending;
         issue = await gh.issue(item.number);
-        if (item.stage === 'claim' && !item.checkpoint?.scope)
-          check(item.claim === claimDigest(issue), 'Missing or changed claim. Inspect the saved run.');
+        if (['claim', 'triage'].includes(item.checkpoint?.step ?? 'claim'))
+          check(
+            item.claim?.issue === claimDigest(issue) && item.claim.scope && item.claim.authorization,
+            'Missing or changed claim. Inspect the saved run.',
+          );
         item.status = 'running';
         delete item.reason;
         item.activity = null;
@@ -140,7 +143,7 @@ export async function work(
             title: issue.title,
             status: 'running',
             stage: 'claim',
-            claim: claimDigest(issue),
+            claim: await captureClaim(gh, issue),
           };
         report.items.push(item);
       }
@@ -159,6 +162,9 @@ export async function work(
           refresh,
           save,
           boundary,
+          onClaimPending() {
+            verified = false;
+          },
           onVerified() {
             verified = true;
           },

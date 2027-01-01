@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   readFileSync,
   writeFileSync,
@@ -56,8 +57,19 @@ export class LocalQueue extends Github {
     throw Error('Local mode needs no GitHub labels');
   }
   async requireLabels() {}
-  async queuedByOwner(n) {
-    check(names(await this.issue(n)).includes(prefix + 'ready'), 'Missing local queue authorization');
+  // Ready files are published by atomic rename. Bind even legacy entries to
+  // this particular file and reply, so removing and requeuing revokes a claim.
+  readyIdentity(n, record) {
+    const { dev, ino, birthtimeNs, ctimeNs } = lstatSync(this.file(n), { bigint: true });
+    return createHash('sha256').update([dev, ino, birthtimeNs, ctimeNs, JSON.stringify(record)].join(':')).digest('hex');
+  }
+  async queuedByOwner(n, phase = 'ready') {
+    const record = this.record(n);
+    check(record.state === phase && (!record.reply || record.reply.binding === fingerprint),
+      'Missing local queue authorization');
+    if (phase === 'ready') return this.readyIdentity(n, record);
+    check(phase === 'running' && record.authorization, 'Unbound local claim');
+    return record.authorization;
   }
   record(n) {
     return JSON.parse(readFileSync(this.file(n), 'utf8'));
@@ -76,6 +88,11 @@ export class LocalQueue extends Github {
     if (next) {
       // Commit the private reply and the ready label with one rename.
       const record = { state: next };
+      if (next === 'running' && expected === 'ready') {
+        const authorization = this.readyIdentity(n, this.record(n));
+        check(transition.authorization === authorization, 'Local queue authorization changed');
+        record.authorization = authorization;
+      }
       if (next === 'needs-input' && transition.question) record.question = transition.question;
       if (transition.reply) {
         check(

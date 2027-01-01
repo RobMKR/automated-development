@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fingerprint, settings } from './settings.mjs';
 import { LocalQueue, FileQueue } from './local-queue.mjs';
-import { processIssue } from './workflow.mjs';
+import { captureClaim, processIssue } from './workflow.mjs';
 import { answerQuestion, cached, editQueue, localDashboard } from './dashboard.mjs';
 import { reportSaver, work } from './runner.mjs';
 import { stoppedReview } from './resume-issue.mjs';
@@ -521,7 +521,11 @@ async function pending(t, file, question = firstLine, interrupt = false, stable 
       return { role: 'Astra', status: 'NEEDS_CLARIFICATION', report: question + '\n' + privateTail };
     },
   };
-  const run = async (target) => processIssue(target, await gh.issue(1), ctx);
+  const run = async (target) => {
+    const issue = await gh.issue(1);
+    target.claim ??= await captureClaim(gh, issue);
+    return processIssue(target, issue, ctx);
+  };
   if (interrupt) {
     const change = gh.setState.bind(gh);
     gh.setState = async (...args) => {
@@ -671,7 +675,7 @@ for (const stable of [false, true]) for (const failFirst of [false, true]) {
 test('completed checks survive immediate main advances, restart and archive import exactly once', async (t) => {
   const dir = isolated(t);
   const gh = new LocalQueue(undefined, dir);
-  gh.issue = async (number) => gh.project(number === 1 ? task : { ...task, number, body: 'Search scope' });
+  gh.issue = async (number) => gh.project(number === 1 ? { ...task, labels: [{ name: 'P1' }] } : { ...task, number, body: 'Search scope' });
   gh.comments = async () => [];
   gh.list = async () => [];
   await gh.setState(1, 'ready', null);
@@ -719,7 +723,7 @@ test('completed checks survive immediate main advances, restart and archive impo
     if (report.items[0].checkpoint?.step === 'checked' && checked.length === 2)
       throw Error('Interrupted after checks');
   }, () => {});
-  report.items.push({ ...item(), stage: 'claim' });
+  report.items.push({ ...item(), stage: 'claim', claim: await captureClaim(gh, await gh.issue(1)) });
   save();
   await assert.rejects(run(save), /Interrupted after checks/);
   report = JSON.parse(readFileSync(join(dir, 'latest.json')));
@@ -893,7 +897,8 @@ for (const file of [true, false]) {
     next.items.push({ ...item(), reply });
     save();
     for (const stage of ['ready', 'running']) {
-      if (stage === 'running') await gh.setState(1, 'running', 'ready');
+      if (stage === 'running')
+        await gh.setState(1, 'running', 'ready', undefined, { authorization: await gh.queuedByOwner(1) });
       const replies = inbox(dir).messages.filter((m) => m.text.startsWith('Private reply'));
       assert.deepEqual(replies, [{ ...saved, title: task.title, unread: false }]);
     }

@@ -64,7 +64,7 @@ export function dependencies(body) {
   return [...ids];
 }
 
-function taskReason(issue) {
+export function taskReason(issue) {
   if (!issue || issue.state !== 'open' || issue.pull_request) return 'Not an open task';
   if (!names(issue).includes(prefix + 'ready')) return 'Not queued';
   if (names(issue).filter((x) => x.startsWith(prefix)).length !== 1)
@@ -93,19 +93,20 @@ export function readiness(issue, byNumber) {
   return reason ? { reason } : prerequisites(issue, byNumber);
 }
 
+export function completedDependency(task, number, dependency) {
+  return number !== task && dependency?.number === number && !dependency.pull_request &&
+    dependency.state === 'closed' && dependency.state_reason === 'completed';
+}
+
 export function prerequisites(issue, byNumber) {
   const open = [];
   try {
     for (const n of dependencies(issue.body)) {
       const dep = byNumber.get(n);
-      if (
-        !dep ||
-        dep.pull_request ||
-        n === issue.number ||
-        (dep.state !== 'open' && !(dep.state === 'closed' && dep.state_reason === 'completed'))
-      )
+      if (completedDependency(issue.number, n, dep)) continue;
+      if (n === issue.number || dep?.number !== n || dep.pull_request || dep.state !== 'open')
         return { reason: 'Unfinished dependency #' + n };
-      if (dep.state === 'open') open.push(n);
+      open.push(n);
     }
   } catch (err) {
     return { reason: err.message };

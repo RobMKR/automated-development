@@ -155,15 +155,29 @@ export class Github {
     );
     return verified;
   }
-  async queuedByOwner(n) {
-    const events = await this.list('issues/' + n + '/events');
-    const last = events
-      .filter((e) => ['labeled', 'unlabeled'].includes(e.event) && e.label?.name === prefix + 'ready')
-      .at(-1);
-    check(
-      last?.event === 'labeled' && last.actor?.login === account,
-      'Queue label must be applied by ' + account,
+  // A claim can survive a crash on either side of the two GitHub writes.
+  // Only the original Ready event and our own ordered transition authorize it.
+  async queuedByOwner(n, phase = 'ready') {
+    const events = (await this.list('issues/' + n + '/events')).filter(
+      (e) => ['labeled', 'unlabeled'].includes(e.event) && e.label?.name?.startsWith(prefix),
     );
+    const start = events.findLastIndex((e) => e.event === 'labeled' && e.label.name === prefix + 'ready');
+    const expected = ['labeled:ready'];
+    // Answering a question also removes Needs Input after adding Ready.
+    if (events[start + 1]?.event === 'unlabeled' && events[start + 1].label.name === prefix + 'needs-input')
+      expected.push('unlabeled:needs-input');
+    if (phase !== 'ready') expected.push('labeled:running');
+    if (phase === 'running') expected.push('unlabeled:ready');
+    const tail = events.slice(start);
+    check(
+      start >= 0 && tail.length === expected.length && tail.every((event, index) =>
+        event.actor?.login === account &&
+        event.event + ':' + event.label.name.slice(prefix.length) === expected[index]),
+      'Queue label must be applied by ' + account + ' and the claim transition must match',
+    );
+    const event = tail[0];
+    check(event.node_id || Number.isSafeInteger(event.id), 'Missing queue event identity');
+    return 'github:' + (event.node_id || event.id);
   }
   message(item, role, status, report) {
     const onPr =

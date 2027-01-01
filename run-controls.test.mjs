@@ -102,7 +102,7 @@ test('control CLI flags are mutually exclusive', () => {
 });
 
 import { work } from './runner.mjs';
-import { claimDigest } from './workflow.mjs';
+import { captureClaim } from './workflow.mjs';
 const task = (number) => ({
   number,
   title: 'Task ' + number,
@@ -119,7 +119,10 @@ function batch(settings = {}) {
     power: async () => ({ onAC: true, battery: 5 }),
     ...settings,
   };
-  const gh = { issues: async () => [task(1), task(3)], issue: async (n) => task(n) };
+  const gh = {
+    issues: async () => [task(1), task(3)], issue: async (n) => task(n),
+    queuedByOwner: async () => 'github:1', comments: async () => [],
+  };
   const run = (processTask, read = () => undefined) =>
     work(config, gh, {}, ctrl, usage, report, () => {}, { processTask, read });
   return { report, ctrl, gh, run };
@@ -157,7 +160,7 @@ test('resume goes to the saved worktree before queue selection even at the issue
 test('an interruption before first scope capture cannot adopt a closed or changed claim', async () => {
   for (const edit of [{ state: 'closed' }, { title: 'Different task' }, { body: 'Changed scope' }]) {
     const { report, run, gh } = batch();
-    report.items.push({ number: 1, status: 'running', stage: 'claim', claim: claimDigest(task(1)) });
+    report.items.push({ number: 1, status: 'running', stage: 'claim', claim: await captureClaim(gh, task(1)) });
     gh.issue = async () => ({ ...task(1), ...edit });
     await assert.rejects(
       run(() => assert.fail('must not run')),

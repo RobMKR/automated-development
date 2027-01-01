@@ -7,7 +7,7 @@ import { settings, fingerprint } from './settings.mjs';
 import { FileQueue } from './local-queue.mjs';
 import { issueView, editQueue } from './dashboard.mjs';
 import { work, reportSaver } from './runner.mjs';
-import { processIssue } from './workflow.mjs';
+import { captureClaim, processIssue } from './workflow.mjs';
 import { options } from './options.mjs';
 import { archiveName, newLocalRun } from './message-ids.mjs';
 import { persist } from './reporter.mjs';
@@ -106,6 +106,7 @@ function fixture(t, reviews, checks = [], stable = false) {
   }
   async function step(report, boundary) {
     const item = report.items[0] ??= { number: 1, stage: 'claim', status: 'running' };
+    item.claim ??= await captureClaim(gh, await gh.issue(item.number));
     await processIssue(item, await gh.issue(item.number), {
       config, gh, workspace, worker, save: saver(report), refresh: async () => {}, boundary: () => boundary?.(item),
     });
@@ -316,6 +317,7 @@ test('dispatches reserved before a crash count toward the worker ceiling', async
   for (let i = 0; i < limits.calls; i++) {
     const current = i ? f.load() : report;
     const item = current.items[0] ??= { number: 1, stage: 'claim', status: 'running' };
+    item.claim ??= await captureClaim(f.gh, await f.gh.issue(1));
     await assert.rejects(processIssue(item, await f.gh.issue(1), {
       config: f.config, gh: f.gh, workspace: f.workspace, save: f.saver(current),
       worker() {

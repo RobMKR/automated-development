@@ -58,6 +58,7 @@ export function options(args) {
     'order',
     'resume-issue',
     'queue-rebase',
+    'checkpoint',
   ];
   const { values: v } = parseArgs({
     args,
@@ -83,7 +84,11 @@ export function options(args) {
   );
   if (modes.length > 1 || (v.hours !== undefined && v.minutes !== undefined))
     throw Error('Choose one mode and one time limit');
-  if ((v.resume || v.recover) && Object.keys(v).length !== 1)
+  if (v.checkpoint !== undefined && (!(v.resume || v.recover) ||
+      !/^[a-f0-9-]{36}:[a-f0-9]{64}$/.test(v.checkpoint)))
+    throw Error('Invalid checkpoint selector');
+  if ((v.resume || v.recover) && (Object.keys(v).length !== (v.checkpoint ? 2 : 1) ||
+      args.length !== (v.checkpoint ? 3 : 1)))
     throw Error('Resume uses saved settings. Remove conflicting run options.');
   const rebase = v['queue-rebase'];
   if (rebase !== undefined && !/^[1-9]\d{0,7}@[a-f0-9]{40}$/.test(rebase))
@@ -97,6 +102,7 @@ export function options(args) {
     order: issueOrder(v.order),
     slack: !!v.slack,
     mode: modes[0] ?? 'run',
+    ...(v.checkpoint && { expectedCheckpoint: v.checkpoint }),
     queue: get('queue', undefined, 1, 99999999),
     maxHours:
       v.minutes === undefined

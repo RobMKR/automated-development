@@ -68,6 +68,12 @@ async function main() {
   if (command !== 'test-ui') {
     const { settings, fingerprint, fixture, stateDir } = await import('./settings.mjs');
     if (fixture) throw Error('Test context cannot start real work');
+    if (command === 'runner' && argv.includes('--resume')) {
+      if (argv.length !== 1) throw Error('Resume uses saved settings. Remove conflicting run options.');
+      const { lastRun, commands } = await import('./reporter.mjs');
+      const { checkpointKey, checkpointStatus } = await import('./run-controls.mjs');
+      argv.push('--checkpoint', checkpointKey(checkpointStatus(lastRun(), false, commands.read)));
+    }
     await checkOrigin(settings.checkout, settings.repo);
     process.env.AUTOMATION_BINDING = fingerprint;
     console.log(settings.repo, '·', settings.delivery, '·', settings.checkout, '· state', stateDir);

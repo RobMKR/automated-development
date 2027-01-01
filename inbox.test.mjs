@@ -827,7 +827,8 @@ test('malformed local controls never reach status or authorize recovery', async 
   const { gh, dir, report } = await pending(t, true);
   const session = '12345678-abcd-4321-beef-123456789abc';
   const checkpoint = {
-    ...report, protocol, session, deadline: Date.parse(later), suspended: 'paused', suspendedAt: Date.parse(start),
+    ...report, protocol, session, skipped: [], config: options(['--draft-only']),
+    deadline: Date.parse(later), suspended: 'paused', suspendedAt: Date.parse(start),
   };
   const raw = credentials[0];
   checkpoint.items[0].title = raw;

@@ -15,7 +15,7 @@ import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } fr
 import { captureClaim, claimDigest, processIssue } from './workflow.mjs';
 import { recordActivity, worker } from './worker.mjs';
 import { names, prefix, eligibility, select } from './issue-selector.mjs';
-import { controlStatus, gate, protocol, resumeReport, unfinished } from './run-controls.mjs';
+import { checkpointKey, checkpointStatus, gate, protocol, resumeReport, unfinished } from './run-controls.mjs';
 import {
   acquire,
   claimWriter,
@@ -289,13 +289,48 @@ export async function restoreReview({ gh, workspace, config, signal, report, sav
   save([], { restored: true });
 }
 
-export function checkLaunch(mode, prior, selfDevelopment = settings.selfDevelopment) {
-  check(!selfDevelopment || mode !== 'recover', 'Self-development requires explicit Resume');
-  if (prior && !prior.finished) {
-    check(prior.protocol === protocol, 'Incompatible checkpoint. Inspect the saved run.');
-    check(prior.binding === fingerprint, 'Restore the saved profile before resuming');
-    identified(prior);
-    check(mode === 'resume' || mode === 'recover', 'Resume the saved run first');
+// The caller owns the writer lock until the first save and throughout the
+// batch. Never derive the requested version from this second read.
+export function checkLaunch(config, prior, read = commands.read, now = Date.now()) {
+  const { mode } = config;
+  check(!settings.selfDevelopment || mode !== 'recover', 'Self-development requires explicit Resume');
+  const state = checkpointStatus(prior, false, read, now);
+  if (mode === 'resume' || mode === 'recover') {
+    check(checkpointKey(state) === config.expectedCheckpoint, 'Saved run changed. Refresh first.');
+    const report = resumeReport(prior, state, mode === 'recover', now);
+    delete report.failedRun;
+    return report;
+  }
+  check(state.mode === 'idle', 'Resume the saved run first');
+  check(mode === 'run' || mode === 'resume-issue', 'Invalid launch mode');
+  check(!config.slack || (settings.delivery === 'direct' && settings.slack), 'Slack is unavailable');
+  return {
+    binding: fingerprint,
+    ...(localInbox && newLocalRun()),
+    protocol,
+    session: crypto.randomUUID(),
+    started: new Date(now).toISOString(),
+    deadline: now + config.maxHours * 3600000,
+    config,
+    items: [],
+    skipped: [],
+  };
+}
+
+// Keep admission and the first atomic save separate from batch error handling.
+// A failed launch must never finalize or overwrite the previous session.
+export function beginLaunch(config, control, onStage) {
+  let report;
+  const release = acquire(control, () => report?.session);
+  try {
+    report = checkLaunch(config, lastRun());
+    const checkpoint = localInbox ? localSave(report, persist) : () => persist(report);
+    const save = reportSaver(report, checkpoint, onStage);
+    save();
+    return { report, save, release };
+  } catch (error) {
+    release();
+    throw error;
   }
 }
 
@@ -315,42 +350,14 @@ async function main(config) {
     );
   const workspace = new Workspace(root, signal);
   const live = ['run', 'resume', 'recover', 'resume-issue'].includes(config.mode);
-  let usage, awake, timer, threads, report;
-  const release = live ? acquire(control, () => report?.session) : () => {};
-  try {
-    if (live) {
-      const prior = lastRun();
-      checkLaunch(config.mode, prior);
-      const state = controlStatus(prior, false, commands.read);
-      if (state.mode !== 'idle') {
-        report = resumeReport(prior, state, config.mode === 'recover');
-        delete report.failedRun;
-        config = report.config;
-        if (state.after) commands.write(report.session, 'after');
-      } else {
-        check(config.mode === 'run' || config.mode === 'resume-issue', 'No interrupted run');
-        report = {
-          binding: fingerprint,
-          ...(localInbox && newLocalRun()),
-          protocol,
-          session: crypto.randomUUID(),
-          started: new Date().toISOString(),
-          deadline: Date.now() + config.maxHours * 3600000,
-          config,
-          items: [],
-          skipped: [],
-        };
-      }
-    }
-  } catch (e) {
-    release();
-    throw e;
-  }
-  const checkpoint = live && localInbox ? localSave(report, persist) : () => persist(report);
-  const save = live && reportSaver(report, checkpoint, (message, event, item) => {
-    info(message);
-    threads?.enqueue(event, item);
-  });
+  let usage, awake, timer, threads;
+  const { report, save, release } = live
+    ? beginLaunch(config, control, (message, event, item) => {
+        info(message);
+        threads?.enqueue(event, item);
+      })
+    : { release: () => {} };
+  if (live) config = report.config;
   const halt = () => {
     if (report?.session) commands.write(report.session, 'stop');
     control.abort(Error('Stop requested'));
@@ -381,7 +388,6 @@ async function main(config) {
           ', Slack ' +
           (config.slack ? 'configured Slack channel' : 'off'),
       );
-      save();
     }
     await gh.preflight();
     if (config.mode === 'init') {

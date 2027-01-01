@@ -143,18 +143,19 @@ export function persist(report, dir = home) {
   const target = join(dir, 'latest.json');
   // A crash can leave a finished checkpoint as the only copy. Repair it
   // before the first write of a new session, even if the budget index failed.
-  if (initialized.get(report) !== target) {
+  const first = initialized.get(report) !== target;
+  if (first) {
     if (existsSync(target)) {
       const snapshot = readFileSync(target, 'utf8');
       const prior = JSON.parse(snapshot);
       if (prior.finished) archiveFinished(dir, prior, snapshot);
     }
-    initialized.set(report, target);
   }
   const temp = target + '.' + process.pid;
   const snapshot = JSON.stringify(report, null, 2) + '\n';
-  writeFileSync(temp, snapshot, { mode: 0o600, flush: !!report.finished });
+  writeFileSync(temp, snapshot, { mode: 0o600, flush: first || !!report.finished });
   renameSync(temp, target);
+  if (first) initialized.set(report, target);
   if (report.finished) archiveFinished(dir, report, snapshot);
 }
 export function latest() {

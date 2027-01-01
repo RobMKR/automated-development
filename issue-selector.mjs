@@ -38,7 +38,7 @@ function continuesDependency(line) {
   // declarations below must have balanced delimiters.
   const text = line.replace(/[*_`]/g, '').trim();
   if (/^[,;]/.test(text)) return true;
-  const ref = text.replace(/^(?:(?:and|or)\b|&)\s*(?:issues?\b\s*)?/i, '');
+  const ref = text.replace(/^(?:(?:and|or)\b(?!\s*\/)|&)\s*(?:issues?\b(?!\s*\/)\s*)?/i, '');
   if (ref !== text && (!ref || ref.startsWith('#'))) return true;
   if (/^(?:[^\s/#]+\s*\/\s*[^\s/#]+\s*)?#\s*\d/.test(ref.replace(/^[[(<]+/, ''))) return true;
   // Check the destination of a descriptive link, including relative paths.

@@ -158,16 +158,17 @@ export function planUpdates({ issues, cards, fields }, active, deferred = new Se
 
 export async function syncProject(gh, active, apply = false, dir = resolve(home, 'project-moves')) {
   const board = await inventory(gh);
+  const lookups = new Map();
   // The GraphQL board snapshot has no blocker evidence. Use the same
   // REST-backed view as the picker for every queued card.
   for (const [number, issue] of board.issues) {
     if (issue.state !== 'open' || !names(issue).includes(prefix + 'ready')) continue;
-    const fresh = await gh.issue(number);
+    const fresh = await gh.issue(number, lookups);
     check(fresh.node_id === issue.id && fresh.number === number, 'Project issue changed');
     board.issues.set(number, { ...fresh, id: issue.id });
   }
   const history = moveHistory(dir, apply);
-  const { requests, deferred } = await acceptMoves(gh, graph, board, history, apply);
+  const { requests, deferred } = await acceptMoves(gh, graph, board, history, apply, Date.now(), lookups);
   const missing = [...board.issues.values()].filter((i) => !board.cards.has(i.id));
   const { changes, counts } = planUpdates(board, active, deferred);
   const status = board.fields.find((f) => f?.name === 'Status');

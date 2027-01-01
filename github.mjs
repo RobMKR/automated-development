@@ -135,8 +135,8 @@ export class Github {
       'Run with --init to install automation labels',
     );
   }
-  async issue(n) {
-    return withBlockers(this, localIssue(await this.api('issues/' + n), n));
+  async issue(n, lookups) {
+    return withBlockers(this, localIssue(await this.api('issues/' + n), n), lookups);
   }
   async issues() {
     const issues = await this.list('issues?state=all');
@@ -153,7 +153,7 @@ export class Github {
   pr(n) {
     return this.api('pulls/' + n);
   }
-  async setState(n, next, expected, previous) {
+  async setState(n, next, expected, previous, { lookups } = {}) {
     const current = names(previous ?? (await this.issue(n))).filter((l) => l.startsWith(prefix));
     check(
       current.length === (expected ? 1 : 0) && (!expected || current[0] === prefix + expected),
@@ -163,7 +163,7 @@ export class Github {
     if (next) await this.api(url, 'POST', { labels: [prefix + next] });
     if (expected && expected !== next)
       await this.api(url + '/' + encodeURIComponent(prefix + expected), 'DELETE');
-    const verified = await this.issue(n);
+    const verified = await this.issue(n, lookups);
     const after = names(verified).filter((l) => l.startsWith(prefix));
     check(
       after.length === (next ? 1 : 0) && (!next || after[0] === prefix + next),

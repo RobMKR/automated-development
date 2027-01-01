@@ -19,7 +19,7 @@ import {
   prerequisites,
   priority,
   relatedPull,
-  dependencies,
+  requiredIssues,
 } from './issue-selector.mjs';
 import { usageClient, readPower, checkPower, selectModels } from './budget-monitor.mjs';
 import { archivedReviews, stoppedReview, withRebases, consumePin } from './resume-issue.mjs';
@@ -182,7 +182,7 @@ function openDependencies(issue, byNumber) {
     const task = pending.pop();
     let direct;
     try {
-      direct = dependencies(task.body);
+      direct = requiredIssues(task);
     } catch {
       continue;
     }

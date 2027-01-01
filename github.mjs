@@ -1,3 +1,4 @@
+import { withBlockers } from './github-blockers.mjs';
 import { settings } from './settings.mjs';
 import { check, requireClaim } from './check.mjs';
 import { run, ghBin } from './process.mjs';
@@ -125,11 +126,14 @@ export class Github {
       'Run with --init to install automation labels',
     );
   }
-  issue(n) {
-    return this.api('issues/' + n);
+  async issue(n) {
+    return withBlockers(this, await this.api('issues/' + n));
   }
-  issues() {
-    return this.list('issues?state=all');
+  async issues() {
+    const issues = await this.list('issues?state=all');
+    const cache = new Map();
+    for (const [index, issue] of issues.entries()) issues[index] = await withBlockers(this, issue, cache);
+    return issues;
   }
   comments(n) {
     return this.list('issues/' + n + '/comments');

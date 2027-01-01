@@ -478,6 +478,11 @@ test('alerts are opt-in and consume only new checkpoint events even across denia
   assert.equal(inbox(dir).alerts, false);
 });
 
+function assertFreshReady({ approvalId, ...record }) {
+  assert.match(approvalId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(record, { state: 'ready' });
+}
+
 const firstLine = 'Should matching be case sensitive?';
 const privateTail = 'Private report\n/Users/fictional/path\nstderr tail';
 
@@ -794,7 +799,7 @@ test('local dashboard status and ordinary retries reject foreign attempts and di
   }
   store(dir, report);
   await verify.action('queue', { number: 1, from: 'needs-input' });
-  assert.deepEqual(gh.record(1), { state: 'ready' });
+  assertFreshReady(gh.record(1));
 });
 
 test('an active legacy local worker accepts only Stop without a session and cannot recover', async (t) => {
@@ -981,7 +986,7 @@ test('scope, discussion, eligibility, exact handoff and retry checks fail closed
   await assert.rejects(submit());
   assert.equal(gh.record(1).state, 'needs-input');
   await editQueue(gh, inventory, 'queue', { number: 1, from: 'needs-input' });
-  assert.deepEqual(gh.record(1), { state: 'ready' });
+  assertFreshReady(gh.record(1));
 });
 
 for (const [kind, value] of [['authentication code', credentials[1]], ['Basic credential', basic]]) {
@@ -1009,7 +1014,7 @@ test('changed file content invalidates the saved answer before any worker runs',
   assert.ok(inbox(dir).messages.some((m) => m.text.includes(data.answer)));
   inventory.invalidate();
   await editQueue(gh, inventory, 'queue', { number: 1 });
-  assert.deepEqual(gh.record(1), { state: 'ready' });
+  assertFreshReady(gh.record(1));
 });
 
 for (const file of [true, false]) {
@@ -1050,7 +1055,7 @@ for (const file of [true, false]) {
     assert.equal(inbox(dir).messages.filter((m) => m.text.includes(data.answer)).length, 1);
     inventory.invalidate();
     await editQueue(gh, inventory, 'queue', { number: 1 });
-    assert.deepEqual(gh.record(1), { state: 'ready' });
+    assertFreshReady(gh.record(1));
   });
 }
 
@@ -1063,7 +1068,7 @@ test('removing ready work preserves the reply as history without granting a late
   await editQueue(gh, inventory, 'remove', { number: 1 });
   assert.ok(inbox(dir).messages.some((m) => m.id === saved.id));
   await gh.setState(1, 'ready', null);
-  assert.deepEqual(gh.record(1), { state: 'ready' });
+  assertFreshReady(gh.record(1));
 });
 
 test('historical questions stay visible without authorizing a reply', async (t) => {

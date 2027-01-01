@@ -11,9 +11,17 @@ export const prefix = 'automation:';
 export const names = (i) => i.labels.map((x) => x.name);
 export const priority = (i) => names(i).filter((n) => /^P[1-3](?:: |$)/.test(n));
 
-export const relatedPull = (n, p) =>
-  p.head?.ref?.startsWith('codex/automated-' + n + '-') ||
-  new RegExp('(?:^|\\s)#' + n + '(?![0-9])').test(p.title + ' ' + p.body);
+export function relatedPull(n, p) {
+  if (p.head?.ref?.startsWith('codex/automated-' + n + '-')) return true;
+  // Repository names are validated at setup. A dot is the only regex
+  // metacharacter in the allowed owner/name alphabet.
+  const repo = settings.repo.replaceAll('.', '\\.');
+  const reference = new RegExp(
+    '(?:^|[^a-z0-9_./-])(?:(?:' + repo + ')?#|https?://github\\.com/' + repo + '/issues/)' + n + '(?![0-9])',
+    'i',
+  );
+  return reference.test(p.title + ' ' + p.body);
+}
 
 // Validate the whole list before extracting IDs. A valid prefix never makes
 // an ambiguous declaration safe to use for selection or claim recovery.

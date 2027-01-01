@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Github, account } from './github.mjs';
@@ -199,14 +199,20 @@ test('local queue replacement revokes the selection and a valid atomic rename re
   const gh = new LocalQueue(undefined, dir);
   gh.issue = async (n) => gh.project(await f.gh.issue(n));
   gh.comments = gh.list = async () => [];
-  await gh.setState(1, 'ready', null);
+  // An old Ready entry is usable without rewriting it during selection.
+  writeFileSync(gh.file(1), JSON.stringify({ state: 'ready' }));
   const pick = async () => ({ number: 1, claim: await captureClaim(gh, await gh.issue(1)) });
+  const legacy = await pick();
+  assert.deepEqual(gh.record(1), { state: 'ready' });
+  await gh.setState(1, null, 'ready');
+  await gh.setState(1, 'ready', null);
   const stale = await pick();
   await gh.setState(1, null, 'ready');
   await gh.setState(1, 'ready', null);
   const calls = [];
   const ctx = { gh, workspace: f.workspace, save() {}, worker(stage) { calls.push(stage); throw Error('boundary'); } };
   const run = async (item) => processIssue(item, await gh.issue(1), ctx);
+  await assert.rejects(run(legacy), /authorization changed/);
   await assert.rejects(run(stale), /authorization changed/);
   assert.deepEqual(f.actions, []);
   assert.equal(gh.record(1).state, 'ready');
@@ -218,4 +224,57 @@ test('local queue replacement revokes the selection and a valid atomic rename re
   await assert.rejects(run(clone(current)), /boundary/);
   assert.deepEqual(f.actions, ['create']);
   assert.deepEqual(calls, ['triage']);
+});
+
+test('a refused pickup is recorded once and the next eligible task can proceed', async () => {
+  const f = fixture();
+  const second = { ...f.task, number: 4, node_id: 'I_second' };
+  f.gh.issues = async () => clone([f.task, second, f.epic, f.dependency]);
+  f.events[0].actor.login = 'other';
+  const list = f.gh.list;
+  f.gh.list = async (path) => path === 'issues/4/events'
+    ? [{ id: 2, actor: { login: account }, label: label('ready'), event: 'labeled' }]
+    : list(path);
+  const config = options(['--issues', '2', '--order', 'priority-desc,date-desc:1,4', '--draft-only']);
+  const report = { items: [] };
+  const usage = {
+    models: async () => ['gpt-6.2-sol', 'gpt-6.3-astra'], read: async () => 90,
+    power: async () => ({ onAC: true, battery: 100 }),
+  };
+  const simulate = () => work(config, f.gh, {}, new AbortController(), usage, report, () => {}, {
+    read: () => undefined,
+    processTask(item) { assert.equal(item.number, 4); item.status = 'reviewed'; },
+  });
+  assert.equal(await simulate(), 'Issue limit reached');
+  assert.deepEqual(report.items.map((item) => item.number), [4]);
+  assert.deepEqual(report.skipped.map((row) => row.number), [1]);
+  assert.match(report.skipped[0].reason, /owner/);
+  assert.equal(await simulate(), 'Issue limit reached');
+  assert.equal(report.skipped.length, 1);
+  assert.deepEqual(f.writes, []);
+});
+
+test('a lookup failure stops selection without marking a refusal', async () => {
+  const f = fixture();
+  f.gh.list = async () => { throw Error('service unavailable'); };
+  const report = { items: [] };
+  await assert.rejects(f.run(report, () => {}), /service unavailable/);
+  assert.deepEqual([report.items, report.skipped, f.actions, f.writes], [[], [], [], []]);
+});
+
+test('competing PRs include punctuation, local URLs and qualified local references only', async () => {
+  const f = fixture();
+  const report = await f.selected();
+  for (const body of [
+    'Fixes (#1)', 'Fixes test-owner/sample-app#1', 'Fixes TEST-owner/Sample-App#1.',
+    'See [task](https://github.com/test-owner/sample-app/issues/1#issuecomment-8)',
+  ]) {
+    f.pulls.splice(0, 1, { number: 10, body });
+    await assert.rejects(f.resume(clone(report.items[0])), /Existing related PR/, body);
+    assert.deepEqual(f.writes, []);
+  }
+  f.pulls.splice(0, 1, { number: 10,
+    body: 'Other: test-owner/other#1, https://github.com/other/sample-app/issues/1, (#11)' });
+  await assert.rejects(f.resume(clone(report.items[0])), /fixture reached worker boundary/);
+  assert.deepEqual(f.actions, ['create', 'triage']);
 });

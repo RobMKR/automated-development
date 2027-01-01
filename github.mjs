@@ -1,5 +1,5 @@
 import { settings } from './settings.mjs';
-import { check } from './check.mjs';
+import { check, requireClaim } from './check.mjs';
 import { run, ghBin } from './process.mjs';
 import { labels, names, prefix } from './issue-selector.mjs';
 
@@ -169,11 +169,11 @@ export class Github {
     if (phase !== 'ready') expected.push('labeled:running');
     if (phase === 'running') expected.push('unlabeled:ready');
     const tail = events.slice(start);
-    check(
+    requireClaim(
       start >= 0 && tail.length === expected.length && tail.every((event, index) =>
         event.actor?.login === account &&
         event.event + ':' + event.label.name.slice(prefix.length) === expected[index]),
-      'Queue label must be applied by ' + account + ' and the claim transition must match',
+      'Queue label must be applied by the owner and the claim transition must match',
     );
     const event = tail[0];
     check(event.node_id || Number.isSafeInteger(event.id), 'Missing queue event identity');

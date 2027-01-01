@@ -1587,7 +1587,10 @@ $('backTop').onclick = () => {
 };
 $('refresh').onclick = () => action('refresh');
 for (const id of ['stop', 'after', 'continue', 'pause', 'resume'])
-  $(id).onclick = () => action(id, { id: data.control?.id });
+  $(id).onclick = () => action(id, {
+    id: data.control?.id,
+    ...(id === 'resume' && { version: data.control?.version }),
+  });
 $('add').onclick = () => {
   $('search').value = '';
   pickerFilters();

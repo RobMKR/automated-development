@@ -23,7 +23,7 @@ import {
 } from './issue-selector.mjs';
 import { usageClient, readPower, checkPower, selectModels } from './budget-monitor.mjs';
 import { archivedReviews, stoppedReview, withRebases, consumePin } from './resume-issue.mjs';
-import { controlStatus, protocol } from './run-controls.mjs';
+import { checkpointKey, checkpointStatus } from './run-controls.mjs';
 import {
   running,
   requestControl,
@@ -313,27 +313,24 @@ export async function answerQuestion(gh, inventory, data) {
   }
 }
 
-function localControl(report, live, read) {
-  if (report === undefined) return controlStatus(undefined, live, read);
-  const unavailable = { mode: 'unavailable' };
-  if (typeof report?.finished === 'string' && Number.isFinite(Date.parse(report.finished)))
-    return controlStatus(undefined, live, read);
-  // Pre-checkpoint workers accept only a sessionless Stop via the runner lock.
+function dashboardControl(report, live, read, privateView) {
+  // A legacy, sessionless live worker must remain stoppable.
   if (live && Array.isArray(report?.items) && report.finished === undefined &&
       report.protocol === undefined && report.session === undefined &&
-      (report.binding === undefined || localReport(report))) return controlStatus(report, live, read);
-  if (!localReport(report) || report.finished !== undefined || report.protocol !== protocol ||
-      typeof report.session !== 'string' ||
-      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(report.session) ||
-      !['paused', 'stopped', undefined].includes(report.suspended) ||
-      !Number.isFinite(report.deadline) || report.deadline <= 0 ||
-      (report.suspendedAt !== undefined && !Number.isSafeInteger(report.suspendedAt))) return unavailable;
-  return controlStatus(report, live, read);
+      (!privateView || report.binding === undefined || localReport(report))) return { mode: 'legacy' };
+  try {
+    if (privateView && report && report.finished === undefined && !localReport(report))
+      return { mode: 'unavailable' };
+    return checkpointStatus(report, live, read);
+  } catch {
+    return { mode: 'unavailable' };
+  }
 }
 
 export function localDashboard({
   gh = client(), privateView = localInbox, readRun = lastRun, isRunning = running,
   usage = usageClient, power = readPower, readCommand = commands.read, sendCommand = requestControl,
+  spawnRunner = spawn,
 } = {}) {
   const history = historyReader(gh.dir);
   function checkpoint() {
@@ -342,7 +339,7 @@ export function localDashboard({
     } catch (err) {
       if (err.code === 'ENOENT') return;
       // Keep a damaged local run distinct from a missing (idle) checkpoint.
-      if (privateView && err instanceof SyntaxError) return null;
+      if (err instanceof SyntaxError) return null;
       throw err;
     }
   }
@@ -395,12 +392,11 @@ export function localDashboard({
   });
   const mac = cached(15000, power);
   const active = () => Boolean(child) || isRunning();
-  const controls = (report, live) => privateView
-    ? localControl(report, live, readCommand) : controlStatus(report, live, readCommand);
+  const controls = (report, live) => dashboardControl(report, live, readCommand, privateView);
   const status = () => controls(checkpoint(), active());
   function launch(args) {
     check(!active(), 'Another worker is active');
-    child = spawn(process.execPath, [entry, ...args], { cwd: root, detached: true, stdio: 'ignore' });
+    child = spawnRunner(process.execPath, [entry, ...args], { cwd: root, detached: true, stdio: 'ignore' });
     const exited = () => {
       child = null;
       queue.invalidate();
@@ -413,14 +409,17 @@ export function localDashboard({
   return {
     invalidateQueue: inventory.invalidate,
     recover() {
-      if (!settings.selfDevelopment && !active() && status().auto) launch(['--recover']);
+      if (settings.selfDevelopment || active()) return;
+      const state = status();
+      if (state.auto) launch(['--recover', '--checkpoint', checkpointKey(state)]);
     },
     async status() {
       const [issues, usage, power, labels] = await Promise.all([queue(), account(), mac(), repoLabels()]);
       let report = checkpoint();
       const live = active();
       const control = controls(report, live);
-      if (privateView && !localReport(report)) report = undefined;
+      if ((privateView && !localReport(report)) || (!privateView && control.mode === 'unavailable'))
+        report = undefined;
       return {
         live,
         inbox: privateView ? inboxPage(history()) : undefined,
@@ -515,10 +514,11 @@ export function localDashboard({
         if (op === 'resume') {
           const state = status();
           check(
-            state.id && state.id === data.id && ['stopped', 'interrupted', 'paused'].includes(state.mode),
+            state.id && state.id === data.id && state.version && state.version === data.version &&
+              ['stopped', 'interrupted', 'paused'].includes(state.mode),
             'Saved run changed. Refresh first.',
           );
-          launch(['--resume']);
+          launch(['--resume', '--checkpoint', checkpointKey(state)]);
           return;
         }
         if (op === 'start' || op === 'resume-issue') {

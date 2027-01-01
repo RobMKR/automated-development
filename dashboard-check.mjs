@@ -244,6 +244,7 @@ const fixture = serverFor(
       }
       if (['pause', 'after', 'continue', 'resume'].includes(op)) {
         assert.equal(d.id, state.control.id);
+        if (op === 'resume') assert.equal(d.version, 'a'.repeat(64));
         state.control.mode = { pause: 'pausing', after: 'draining', continue: 'running', resume: 'running' }[
           op
         ];
@@ -617,7 +618,7 @@ try {
   await page.waitForSelector('#continue:visible');
   assert.match(await page.textContent('#runNotice'), /Pause requested/);
   state.live = false;
-  state.control = { mode: 'paused', number: 311, id: 'example', remaining: 60000 };
+  state.control = { mode: 'paused', number: 311, id: 'example', version: 'a'.repeat(64), remaining: 60000 };
   await reload();
   assert.equal(await page.textContent('#state'), 'Paused');
   assert.match(await page.textContent('#task'), /Resume #311/);

@@ -15,7 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { settings, fingerprint } from './settings.mjs';
+import { settings } from './settings.mjs';
 import { validate } from './profile.mjs';
 import { allowedFile } from './workspace.mjs';
 import { workerEnvironment } from './worker.mjs';
@@ -23,7 +23,7 @@ import { run } from './process.mjs';
 import { imageRecipe } from './local-checks.mjs';
 import { checkLaunch } from './runner.mjs';
 import { options } from './options.mjs';
-import { protocol } from './run-controls.mjs';
+import { checkpointKey, checkpointStatus } from './run-controls.mjs';
 import { FileQueue, LocalQueue } from './local-queue.mjs';
 import { claimWriter } from './reporter.mjs';
 import { captureClaim, processIssue } from './workflow.mjs';
@@ -318,14 +318,22 @@ test('agent subprocess does not inherit unrelated credentials or runtime overrid
   );
 });
 
-test('start cannot restore saved merge authority and self recovery must be explicit', () => {
-  const saved = { protocol, binding: fingerprint, session: 'previous', suspended: 'stopped' };
-  assert.throws(() => checkLaunch(options(['--draft-only']).mode, saved), /Resume/);
-  assert.throws(() => checkLaunch('resume', { ...saved, protocol: 99 }), /Incompatible/);
-  assert.throws(() => checkLaunch('recover', saved, true), /explicit Resume/);
+test('start cannot restore saved merge authority and self recovery must be explicit', (t) => {
+  const before = settings.selfDevelopment;
+  settings.selfDevelopment = true;
+  t.after(() => { settings.selfDevelopment = before; });
+  const read = () => undefined;
+  const saved = checkLaunch(options([]), undefined, read);
+  saved.suspended = 'stopped';
+  saved.suspendedAt = Date.now();
+  const key = checkpointKey(checkpointStatus(saved, false, read));
+  const resume = options(['--resume', '--checkpoint', key]);
+  assert.throws(() => checkLaunch(options(['--draft-only']), saved, read), /Resume/);
+  assert.throws(() => checkLaunch(resume, { ...saved, protocol: 99 }, read), /Incompatible/);
+  assert.throws(() => checkLaunch(options(['--recover', '--checkpoint', key]), saved, read), /explicit Resume/);
   assert.throws(() => options(['--resume', '--draft-only']), /saved settings/);
-  checkLaunch('resume', saved, true);
-  checkLaunch('run', { ...saved, finished: 'done' }, true);
+  checkLaunch(resume, saved, read);
+  checkLaunch(options([]), { ...saved, finished: new Date().toISOString() }, read);
 });
 
 test('local candidate reaches human review after both checks and cannot publish', async (t) => {

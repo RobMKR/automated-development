@@ -26,6 +26,9 @@ export function relatedPull(n, p) {
 // Validate the whole list before extracting IDs. A valid prefix never makes
 // an ambiguous declaration safe to use for selection or claim recovery.
 const localList = /^#[1-9]\d*(?:\s*,\s*#[1-9]\d*)*(?:(?:\s*,)?\s+and\s+#[1-9]\d*)?$/i;
+const repository = '[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}';
+const qualified = new RegExp('(' + repository + ')#([1-9]\\d*)', 'gi');
+const token = new RegExp('(' + repository + ')?#([1-9]\\d*)', 'gi');
 const invalidDependency = 'Invalid dependency list. Use "Depends on #12, #13".';
 
 // A wrapped list is ambiguous. Reject it instead of checking only the first
@@ -35,12 +38,17 @@ function continuesDependency(line) {
   // declarations below must have balanced delimiters.
   const text = line.replace(/[*_`]/g, '').trim();
   if (/^[,;]/.test(text)) return true;
-  const ref = text.replace(/^(?:(?:and|or)\b|&)\s*(?:issues?\b\s*)?/i, '');
+  // An owner can itself be named "and", "or" or "issues". Test each
+  // interpretation instead of discarding part of a repository name.
+  const tail = text.replace(/^(?:(?:and|or)\b|&)\s*/i, '');
+  const ref = tail === text ? tail : tail.replace(/^issues?\b\s*/i, '');
   if (ref !== text && (!ref || ref.startsWith('#'))) return true;
-  if (/^(?:[^\s/#]+\/[^\s/#]+)?#\d/.test(ref.replace(/^[[(<]+/, ''))) return true;
-  // Check the destination of a descriptive link, including relative paths.
-  const path = ref.replace(/^\[[^\]]*\]\(\s*/, '').replace(/^[(<]+/, '');
-  return /^(?:\S*\/)?(?:issues|pull)\/\d/i.test(path);
+  return [text, tail, ref].some(candidate => {
+    if (/^(?:[^\s/#]+\s*\/\s*[^\s/#]+\s*)?#\s*\d/.test(candidate.replace(/^[[(<]+/, ''))) return true;
+    // Check the destination of a descriptive link, including relative paths.
+    const path = candidate.replace(/^\[[^\]]*\]\(\s*/, '').replace(/^[(<]+/, '');
+    return /^(?:\S*\/)?(?:issues|pull)\/\d/i.test(path);
+  });
 }
 
 export function dependencies(body) {
@@ -50,26 +58,46 @@ export function dependencies(body) {
     const line = raw.trim().replace(/^(?:-\s*|[+*]\s+)/, '');
     if (afterDeclaration && continuesDependency(line))
       throw Error('Invalid dependency continuation. Repeat "Depends on" on each line.');
-    afterDeclaration = /^[*_]*depends\s+on(?=\b|_)/i.test(line);
+    const blocked = /^[*_]*blocked\s+by(?=\b|_)/i.test(line);
+    afterDeclaration = blocked || /^[*_]*depends\s+on(?=\b|_)/i.test(line);
     if (!afterDeclaration) continue;
     const declaration = line
-      .replace(/^(\*{1,2}|_{1,2})(depends\s+on\b.*)\1(?=\.|$|\s+related to\s)/i, '$2')
-      .replace(/^(\*{1,2}|_{1,2})(depends\s+on:?)\1/i, '$2')
-      .replace(/^depends\s+on\b\s*:?/i, '')
+      .replace(/^(\*{1,2}|_{1,2})((?:depends\s+on|blocked\s+by)\b.*)\1(?=\.|$|\s+related to\s)/i, '$2')
+      .replace(/^(\*{1,2}|_{1,2})((?:depends\s+on|blocked\s+by):?)\1/i, '$2')
+      .replace(/^(?:depends\s+on|blocked\s+by)\b\s*:?/i, '')
       .trim()
       .replace(/\.$/, '');
-    if (declaration.includes('/'))
+    if (!blocked && declaration.includes('/'))
       throw Error('Invalid dependency. Use local issue numbers without repository names or URLs.');
-    // Existing issues can end with a separate "Related to #N" sentence.
     const lists = declaration.split(/\.\s+related to\s+/i);
-    if (lists.length > 2 || !lists.every((list) => localList.test(list))) throw Error(invalidDependency);
-    for (const [digits] of lists[0].matchAll(/\d+/g)) {
+    if (lists.length > 2 || !lists.every(list =>
+      localList.test(blocked ? list.replace(qualified, '#$2') : list))) throw Error(invalidDependency);
+    for (const [, repo, digits] of lists[0].matchAll(token)) {
       const number = Number(digits);
-      if (!Number.isSafeInteger(number)) throw Error(invalidDependency);
-      ids.add(number);
+      if (!Number.isSafeInteger(number) || (repo && /\/(?:\.|\.\.)$|\.git$/i.test(repo))) throw Error(invalidDependency);
+      ids.add(reference(repo, number));
     }
   }
   return [...ids];
+}
+
+export function reference(repo, number) {
+  return !repo || repo.toLowerCase() === settings.repo.toLowerCase()
+    ? number : repo.toLowerCase() + '#' + number;
+}
+
+export function requiredIssues(issue) {
+  const declared = dependencies(issue.body);
+  const proof = issue.blockerEvidence;
+  const summary = issue.issue_dependencies_summary;
+  if (issue.blockersUnavailable || (!proof && summary !== undefined &&
+      (summary?.total_blocked_by !== 0 || summary?.blocked_by !== 0)))
+    throw Error('Cannot verify GitHub blockers. Refresh before pickup.');
+  return [...new Set([...declared, ...(proof ?? []).map(row => row.ref)])];
+}
+
+export function blockerState(issue, ref) {
+  return issue.blockerEvidence?.find(row => row.ref === ref);
 }
 
 export function taskReason(issue) {
@@ -107,11 +135,17 @@ export function completedDependency(task, number, dependency) {
 }
 
 export function prerequisites(issue, byNumber) {
-  const open = [];
+  const open = [], remote = [];
   try {
-    for (const n of dependencies(issue.body)) {
+    for (const n of requiredIssues(issue)) {
+      const evidence = blockerState(issue, n);
+      if (typeof n === 'string') {
+        if (!evidence?.completed) remote.push(n);
+        continue;
+      }
       const dep = byNumber.get(n);
-      if (completedDependency(issue.number, n, dep)) continue;
+      if (completedDependency(issue.number, n, dep) && (!evidence ||
+          (evidence.completed && evidence.id === dep.node_id))) continue;
       if (n === issue.number || dep?.number !== n || dep.pull_request || dep.state !== 'open')
         return { reason: 'Unfinished dependency #' + n };
       open.push(n);
@@ -119,6 +153,9 @@ export function prerequisites(issue, byNumber) {
   } catch (err) {
     return { reason: err.message };
   }
+  if (remote.length) return {
+    reason: 'Waiting for ' + [...open.map(n => '#' + n), ...remote].join(', '),
+  };
   if (!open.length) return { reason: null };
   return {
     reason: 'Unfinished dependency ' + open.map((n) => '#' + n).join(', '),

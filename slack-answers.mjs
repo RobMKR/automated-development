@@ -219,6 +219,8 @@ export async function applyAnswer(gh, q, answer) {
   const current = await gh.issue(n);
   if (
     current.state !== 'open' ||
+    current.blockersUnavailable ||
+    JSON.stringify(current.blockerEvidence) !== JSON.stringify(issue.blockerEvidence) ||
     current.body !== issue.body ||
     current.title !== issue.title ||
     names(current).sort().join('\n') !== names(issue).sort().join('\n')

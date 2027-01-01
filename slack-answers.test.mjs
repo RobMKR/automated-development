@@ -334,3 +334,15 @@ test('invalid answer is acknowledged once and a later valid correction still wor
   ]);
   assert.equal(f.comments.length, 3);
 });
+
+test('Slack answer cannot requeue an issue if a blocker appeared during the reply', async () => {
+  const { gh, issue } = fixture();
+  const api = gh.api;
+  gh.api = async (...args) => {
+    const result = await api(...args);
+    issue.blockerEvidence = [{ ref: 'example/mobile#15', id: 'M15', native: true, completed: false }];
+    return result;
+  };
+  assert.equal(await applyAnswer(gh, q, answer), 'stale');
+  assert.equal(issue.labels[1].name, 'automation:needs-input');
+});

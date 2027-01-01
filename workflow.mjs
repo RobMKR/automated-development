@@ -4,13 +4,15 @@ import { fingerprint, settings } from './settings.mjs';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { check, web, verifyTarget, verifyComment, passedLocally } from './github.mjs';
-import { names, prefix, dependencies, priority, relatedPull, taskReason, completedDependency } from './issue-selector.mjs';
+import { names, prefix, requiredIssues, blockerState, priority, relatedPull, taskReason, completedDependency } from './issue-selector.mjs';
 
 import { blockerContext, HistoryConflict, openGuard, recordReview, reviewFindings, stopReason, stopReview } from './review-guard.mjs';
 
 const maxTestFixes = 3;
 const record = (i) => ({
   number: i.number,
+  ...(i.blockerEvidence && { blockers: digest(i.blockerEvidence) }),
+  ...(i.blockersUnavailable && { blockersUnavailable: true }),
   ...(i.continues !== undefined && { continues: i.continues }),
   title: i.title,
   body: i.body,
@@ -31,11 +33,19 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 async function context(gh, issue, cutoff) {
   const parent = Number(issue.body?.match(/^Epic #(\d+)/)?.[1]);
   const related = [];
-  const required = new Set(dependencies(issue.body));
+  const required = new Set(requiredIssues(issue));
+  for (const ref of required) {
+    const proof = blockerState(issue, ref);
+    if (typeof ref === 'string') {
+      requireClaim(proof?.completed, 'Unfinished dependency ' + ref);
+      required.delete(ref);
+    } else if (proof) requireClaim(proof.completed, 'Unfinished dependency #' + ref);
+  }
   for (const n of new Set([parent, ...required].filter(Boolean))) {
     const i = await gh.issue(n);
     if (required.has(n))
-      requireClaim(completedDependency(issue.number, n, i), 'Unfinished dependency #' + n);
+      requireClaim(completedDependency(issue.number, n, i) &&
+        (!blockerState(issue, n) || blockerState(issue, n).id === i.node_id), 'Unfinished dependency #' + n);
     requireClaim(i?.number === n && !i.pull_request, 'Invalid related issue #' + n);
     if (cutoff) check(Date.parse(i.updated_at) < cutoff, `Related issue #${n} changed since triage`);
     related.push({ ...record(i), comments: (await gh.comments(n)).map(comment) });
@@ -293,7 +303,8 @@ export async function processIssue(item, issue, ctx) {
 
   const related = async () => {
     const latest = await context(gh, await gh.issue(n));
-    check(same(latest.related, data.related), 'Parent or prerequisite changed');
+    check(same(latest.related, data.related) && latest.issue.blockers === data.issue.blockers,
+      'Parent or prerequisite changed');
   };
   if (recovering) {
     if (item.label) await scope();

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 import { boardStatus, inventory, observe, syncProject as sync } from './project-sync.mjs';
-import { repo } from './github.mjs';
+import { Github, repo } from './github.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'automation-moves-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -353,4 +353,48 @@ test('the mirror cannot authorize itself when a ready label disappears between p
   await syncProject(gh, null, true);
   assert.deepEqual(labels, []);
   assert.equal(writes[1].v0.value.singleSelectOptionId, 'o1');
+});
+
+test('Project Ready cards and owner moves cannot bypass a native cross-repository blocker', async () => {
+  for (const queued of [false, true]) {
+    const { gh, issue, labels, writes } = moved();
+    if (queued) issue.labels.nodes.push({ name: 'automation:ready' });
+    const read = gh.issue;
+    gh.issue = async n => ({
+      ...await read(n), blockerEvidence: [{ ref: 'example/mobile#1', id: 'M1', native: true, completed: false }],
+    });
+    const result = await syncProject(gh, null, true);
+    assert.deepEqual(labels, []);
+    if (queued) assert.equal(result.counts.Blocked, 1);
+    assert.equal(writes.at(-1).v0.value.singleSelectOptionId, queued ? 'blocked' : 'o1');
+  }
+});
+
+test('one Project refresh shares the external lookup budget across all queued cards', async () => {
+  const { gh, issue, r, p, card } = moved();
+  issue.labels.nodes.push({ name: 'automation:ready' });
+  for (const n of [2, 3]) {
+    r.issues.nodes.push({ ...issue, id: 'i' + n, number: n });
+    p.items.nodes.push({ ...card, id: 'card' + n, content: { ...card.content, id: 'i' + n, number: n } });
+  }
+  let reads = 0;
+  const api = gh.api;
+  gh.issue = Github.prototype.issue;
+  gh.api = async (path, ...args) => {
+    if (path === 'graphql') return api(path, ...args);
+    const number = Number(path.split('/').at(-1));
+    if (path.startsWith('repos/')) {
+      reads++;
+      return { number, node_id: 'm' + number, state: 'closed', state_reason: 'completed',
+        repository_url: 'https://api.github.com/repos/example/mobile' };
+    }
+    const refs = number === 3 ? [11] : Array.from({ length: 10 }, (_, i) => i + 1);
+    return { ...task(number, 'ready'), node_id: 'i' + number, repository_url: 'https://api.github.com/repos/' + repo,
+      issue_dependencies_summary: { blocked_by: 0, total_blocked_by: 0 },
+      body: 'Epic #4\nBlocked by ' + refs.map(i => 'example/mobile#' + i).join(', ') };
+  };
+  const result = await syncProject(gh);
+  assert.equal(reads, 10);
+  assert.equal(result.counts.Blocked, 1);
+  assert.equal(result.counts['Ready for development'], 2);
 });

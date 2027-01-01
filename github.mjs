@@ -1,3 +1,4 @@
+import { withBlockers } from './github-blockers.mjs';
 import { settings } from './settings.mjs';
 import { check, requireClaim } from './check.mjs';
 import { run, ghBin } from './process.mjs';
@@ -65,6 +66,15 @@ export function verifyPR(pr, item) {
   check(pr.base.sha === item.base, 'PR base changed. Fresh review required');
 }
 
+// GitHub may redirect reads after an issue transfer. Never accept or pass
+// content from a different repository, even if its issue number matches.
+function localIssue(row, number) {
+  check(Number.isSafeInteger(number) && number > 0 && row?.number === number &&
+    row.repository_url?.toLowerCase() === 'https://api.github.com/repos/' + repo.toLowerCase(),
+    'GitHub issue repository or number changed');
+  return row;
+}
+
 export class Github {
   constructor(signal) {
     this.signal = signal;
@@ -125,11 +135,17 @@ export class Github {
       'Run with --init to install automation labels',
     );
   }
-  issue(n) {
-    return this.api('issues/' + n);
+  async issue(n, lookups) {
+    return withBlockers(this, localIssue(await this.api('issues/' + n), n), lookups);
   }
-  issues() {
-    return this.list('issues?state=all');
+  async issues() {
+    const issues = await this.list('issues?state=all');
+    const lookups = new Map();
+    for (const [index, issue] of issues.entries()) {
+      localIssue(issue, issue.number);
+      issues[index] = await withBlockers(this, issue, lookups);
+    }
+    return issues;
   }
   comments(n) {
     return this.list('issues/' + n + '/comments');
@@ -137,7 +153,7 @@ export class Github {
   pr(n) {
     return this.api('pulls/' + n);
   }
-  async setState(n, next, expected, previous) {
+  async setState(n, next, expected, previous, { lookups } = {}) {
     const current = names(previous ?? (await this.issue(n))).filter((l) => l.startsWith(prefix));
     check(
       current.length === (expected ? 1 : 0) && (!expected || current[0] === prefix + expected),
@@ -147,7 +163,7 @@ export class Github {
     if (next) await this.api(url, 'POST', { labels: [prefix + next] });
     if (expected && expected !== next)
       await this.api(url + '/' + encodeURIComponent(prefix + expected), 'DELETE');
-    const verified = await this.issue(n);
+    const verified = await this.issue(n, lookups);
     const after = names(verified).filter((l) => l.startsWith(prefix));
     check(
       after.length === (next ? 1 : 0) && (!next || after[0] === prefix + next),

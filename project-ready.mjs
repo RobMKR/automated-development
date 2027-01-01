@@ -121,7 +121,7 @@ function verify(data, board, issue, card, time) {
   return 'owner';
 }
 
-export async function acceptMoves(gh, graph, board, history, apply, now = Date.now()) {
+export async function acceptMoves(gh, graph, board, history, apply, now = Date.now(), lookups = new Map()) {
   const requests = [],
     deferred = new Set();
   let pulls;
@@ -143,7 +143,7 @@ export async function acceptMoves(gh, graph, board, history, apply, now = Date.n
       continue;
     }
     pulls ??= await gh.list('pulls?state=open');
-    const fresh = await gh.issue(n);
+    const fresh = await gh.issue(n, lookups);
     check(fresh.node_id === issue.id && fresh.number === n && !fresh.pull_request, 'Issue identity changed');
     if (fresh.state !== 'open' || names(fresh).some((l) => l.startsWith(prefix))) {
       postpone();
@@ -165,7 +165,7 @@ export async function acceptMoves(gh, graph, board, history, apply, now = Date.n
             ? null
             : info.reason;
     if (!reason && apply) {
-      const updated = await gh.setState(n, 'ready', null, fresh);
+      const updated = await gh.setState(n, 'ready', null, fresh, { lookups });
       board.issues.set(n, { ...updated, id: issue.id });
     }
     if (!reason && !apply) postpone();

@@ -26,7 +26,9 @@ export function relatedPull(n, p) {
 // Validate the whole list before extracting IDs. A valid prefix never makes
 // an ambiguous declaration safe to use for selection or claim recovery.
 const localList = /^#[1-9]\d*(?:\s*,\s*#[1-9]\d*)*(?:(?:\s*,)?\s+and\s+#[1-9]\d*)?$/i;
-const qualified = /([a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100})#([1-9]\d*)/gi;
+const repository = '[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}';
+const qualified = new RegExp('(' + repository + ')#([1-9]\\d*)', 'gi');
+const token = new RegExp('(' + repository + ')?#([1-9]\\d*)', 'gi');
 const invalidDependency = 'Invalid dependency list. Use "Depends on #12, #13".';
 
 // A wrapped list is ambiguous. Reject it instead of checking only the first
@@ -38,7 +40,7 @@ function continuesDependency(line) {
   if (/^[,;]/.test(text)) return true;
   const ref = text.replace(/^(?:(?:and|or)\b|&)\s*(?:issues?\b\s*)?/i, '');
   if (ref !== text && (!ref || ref.startsWith('#'))) return true;
-  if (/^(?:[^\s/#]+\/[^\s/#]+)?#\d/.test(ref.replace(/^[[(<]+/, ''))) return true;
+  if (/^(?:[^\s/#]+\s*\/\s*[^\s/#]+\s*)?#\s*\d/.test(ref.replace(/^[[(<]+/, ''))) return true;
   // Check the destination of a descriptive link, including relative paths.
   const path = ref.replace(/^\[[^\]]*\]\(\s*/, '').replace(/^[(<]+/, '');
   return /^(?:\S*\/)?(?:issues|pull)\/\d/i.test(path);
@@ -65,7 +67,7 @@ export function dependencies(body) {
     const lists = declaration.split(/\.\s+related to\s+/i);
     if (lists.length > 2 || !lists.every(list =>
       localList.test(blocked ? list.replace(qualified, '#$2') : list))) throw Error(invalidDependency);
-    for (const [, repo, digits] of lists[0].matchAll(/(?:([a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}))?#([1-9]\d*)/gi)) {
+    for (const [, repo, digits] of lists[0].matchAll(token)) {
       const number = Number(digits);
       if (!Number.isSafeInteger(number) || (repo && /\/(?:\.|\.\.)$|\.git$/i.test(repo))) throw Error(invalidDependency);
       ids.add(reference(repo, number));

@@ -40,15 +40,20 @@ export async function withBlockers(gh, issue, cache = new Map()) {
       rows.filter(row => row.state === 'open').length === summary.blocked_by, 'Incomplete blocker list');
 
     const external = declared.filter(ref => typeof ref === 'string' && !found.has(ref));
-    check(external.length <= 50, 'Too many external dependencies');
+    // Bound text-driven GETs across the entire inventory, including failed
+    // lookups. A fresh single-issue read uses a new cache for claim checks.
+    check(cache.size + external.filter(ref => !cache.has(ref)).length <= 10,
+      'External dependency lookup limit reached');
     for (const ref of external) {
       if (!cache.has(ref)) {
+        cache.set(ref, null);
         const [repo, number] = ref.split('#');
         const row = await gh.api('repos/' + repo + '/issues/' + number, 'GET', undefined, true);
         const entry = evidence(row, false);
         check(entry.ref === ref, 'External dependency changed');
         cache.set(ref, entry);
       }
+      check(cache.get(ref), 'Unavailable external dependency');
       found.set(ref, cache.get(ref));
     }
     if (!found.size) return issue;

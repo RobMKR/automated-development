@@ -170,3 +170,79 @@ test('local delivery retains GitHub blockers while projecting its own queue labe
   assert.match(issueView(await gh.issues()).find(i => i.number === 1).reason, /mobile#5/);
   assert.deepEqual(f.writes, []);
 });
+
+test('a twelve-issue queue leaves only the four independent tasks eligible', async () => {
+  const edges = new Map([
+    [34, [33]], [36, [33, 34, 35, '108', '109']], [37, [36]], [38, [36]],
+    [41, [33, 34]], [42, [39, 40]], [43, [42, 41, '110', 35]], [44, [42]],
+  ]);
+  const gh = new Github();
+  const rows = Array.from({ length: 12 }, (_, i) => {
+    const issue = task(33 + i);
+    const deps = edges.get(issue.number) ?? [];
+    if (deps.length) issue.body += '\n**Blocked by** ' +
+      deps.map(n => (typeof n === 'string' ? other : repo) + '#' + n).join(', ');
+    issue.issue_dependencies_summary = { blocked_by: deps.length, total_blocked_by: deps.length };
+    return issue;
+  });
+  gh.api = async path => {
+    if (path.startsWith('issues?state=all&')) return structuredClone(rows);
+    const n = Number(path.match(/^issues\/(\d+)\/dependencies\/blocked_by\?/)[1]);
+    return edges.get(n).map(ref => typeof ref === 'string' ? foreign(Number(ref)) : task(ref));
+  };
+  const issues = await gh.issues();
+  const expected = [33, 35, 39, 40];
+  const { ready, skipped } = select(issues);
+  assert.deepEqual(ready.map(i => i.number), expected);
+  assert.equal(skipped.length, 8);
+  const view = issueView(issues);
+  assert.deepEqual(view.filter(i => i.order >= 0).map(i => i.number), expected);
+  assert.deepEqual(view.find(i => i.number === 44).requires, [42, 39, 40]);
+  assert.match(view.find(i => i.number === 36).reason, /mobile#108.*mobile#109/);
+});
+
+test('malformed wrapped foreign references never authorize a partial completed list', async () => {
+  for (const newline of ['\n', '\r\n', '\r']) {
+    for (const tail of ['and example/mobile #4', 'or example/mobile# 4', '- example / mobile #4']) {
+      const f = fixture('Blocked by #3' + newline + tail, [], [done(task(3))]);
+      const rows = await f.gh.issues();
+      assert.equal(select(rows).ready.length, 0);
+      assert.match(issueView(rows).find(i => i.number === 1).reason, /Invalid dependency/);
+      await assert.rejects(captureClaim(f.gh, rows[0]), /Invalid dependency/);
+      assert.deepEqual(f.writes, []);
+    }
+  }
+});
+
+test('a transferred local dependency cannot provide completion or foreign context', async () => {
+  const f = fixture('Blocked by ' + repo + '#3', [], [done(task(3))]);
+  const issue = (await f.gh.issues())[0];
+  assert.equal(select(f.rows).ready.length, 1);
+  const claim = await captureClaim(f.gh, issue);
+  for (const replacement of [done(foreign(3)), done(task(5))]) {
+    const api = f.gh.api;
+    f.gh.api = async (path, ...args) => path === 'issues/3' ? replacement : api(path, ...args);
+    f.gh.comments = async n => { assert.notEqual(n, 3); return []; };
+    await assert.rejects(captureClaim(f.gh, issue), /repository or number/);
+    await assert.rejects(processIssue({ number: 1, claim }, issue, { gh: f.gh }), /repository or number/);
+    assert.deepEqual(f.writes, []);
+  }
+  f.rows[2] = done(foreign(3));
+  await assert.rejects(f.gh.issues(), /repository or number/);
+});
+
+test('text-only external lookups share an inventory budget including failures, never stale authorization', async () => {
+  const f = fixture('Blocked by example/mobile#1');
+  for (let n = 1; n <= 15; n++) {
+    f.rows.push(task(20 + n, 'Epic #2\nBlocked by example/mobile#' + n));
+    if (n !== 1) f.external.set('repos/example/mobile/issues/' + n, done(foreign(n)));
+  }
+  const snapshot = await f.gh.issues();
+  const calls = f.requests.filter(p => p.startsWith('repos/'));
+  assert.equal(calls.length, 10);
+  assert.equal(new Set(calls).size, 10);
+  assert.equal(select(snapshot).ready.length, 9);
+  assert.ok(select(snapshot).skipped.some(i => i.number === 35 && /Cannot verify/.test(i.reason)));
+  f.external.set('repos/example/mobile/issues/2', foreign(2));
+  assert.equal(select([await f.gh.issue(22)]).ready.length, 0);
+});

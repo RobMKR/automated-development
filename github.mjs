@@ -66,6 +66,15 @@ export function verifyPR(pr, item) {
   check(pr.base.sha === item.base, 'PR base changed. Fresh review required');
 }
 
+// GitHub may redirect reads after an issue transfer. Never accept or pass
+// content from a different repository, even if its issue number matches.
+function localIssue(row, number) {
+  check(Number.isSafeInteger(number) && number > 0 && row?.number === number &&
+    row.repository_url?.toLowerCase() === 'https://api.github.com/repos/' + repo.toLowerCase(),
+    'GitHub issue repository or number changed');
+  return row;
+}
+
 export class Github {
   constructor(signal) {
     this.signal = signal;
@@ -127,12 +136,15 @@ export class Github {
     );
   }
   async issue(n) {
-    return withBlockers(this, await this.api('issues/' + n));
+    return withBlockers(this, localIssue(await this.api('issues/' + n), n));
   }
   async issues() {
     const issues = await this.list('issues?state=all');
-    const cache = new Map();
-    for (const [index, issue] of issues.entries()) issues[index] = await withBlockers(this, issue, cache);
+    const lookups = new Map();
+    for (const [index, issue] of issues.entries()) {
+      localIssue(issue, issue.number);
+      issues[index] = await withBlockers(this, issue, lookups);
+    }
     return issues;
   }
   comments(n) {

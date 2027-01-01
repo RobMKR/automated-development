@@ -354,3 +354,18 @@ test('the mirror cannot authorize itself when a ready label disappears between p
   assert.deepEqual(labels, []);
   assert.equal(writes[1].v0.value.singleSelectOptionId, 'o1');
 });
+
+test('Project Ready cards and owner moves cannot bypass a native cross-repository blocker', async () => {
+  for (const queued of [false, true]) {
+    const { gh, issue, labels, writes } = moved();
+    if (queued) issue.labels.nodes.push({ name: 'automation:ready' });
+    const read = gh.issue;
+    gh.issue = async n => ({
+      ...await read(n), blockerEvidence: [{ ref: 'example/mobile#1', id: 'M1', native: true, completed: false }],
+    });
+    const result = await syncProject(gh, null, true);
+    assert.deepEqual(labels, []);
+    if (queued) assert.equal(result.counts.Blocked, 1);
+    assert.equal(writes.at(-1).v0.value.singleSelectOptionId, queued ? 'blocked' : 'o1');
+  }
+});

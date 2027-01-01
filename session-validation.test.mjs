@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { settings } from './settings.mjs';
@@ -14,6 +14,10 @@ const none = () => undefined;
 const start = options(['--minutes', '15', '--draft-only', '--issues', '2', '--rounds', '3']);
 const now = Date.now();
 const saved = () => checkLaunch(start, undefined, none, now - 60000);
+const claim = { issue: 'a'.repeat(64), scope: 'b'.repeat(64), authorization: 'github:123' };
+const selected = { number: 3, stage: 'claim', status: 'running', claim };
+const triage = { ...selected, stage: 'triage', path: '/fixture', branch: 'codex/example', base: 'c'.repeat(40),
+  checkpoint: { step: 'triage', authorized: true, scope: claim.scope } };
 const state = (r, read = none) => checkpointStatus(r, false, read, now);
 const request = (r, mode = 'resume', read = none) =>
   options(['--' + mode, '--checkpoint', checkpointKey(state(r, read))]);
@@ -98,6 +102,12 @@ test('damaged snapshots disable dashboard actions and fail closed at the writer'
     { suspended: 'interrupted' }, { deadline: now - 30000, suspendedAt: now - 90000 },
     { recoveryInProgress: 1 }, { stopAfterIssue: 'no' }, { items: [null] }, { skipped: [null] },
     { items: [{ number: 8, status: 'unknown' }] },
+    { items: [{ number: 8, status: 'running' }] },
+    { items: [{ ...selected, claim: { ...claim, authorization: '' } }] },
+    { items: [{ ...triage, checkpoint: { ...triage.checkpoint, scope: 'a'.repeat(64) } }] },
+    { items: [{ ...triage, handoffs: [null] }] },
+    { items: [{ ...triage, path: undefined }] },
+    { items: [{ ...triage, checkpoint: { ...triage.checkpoint, step: 'decision' } }] },
     { items: [{ number: 8, status: 'paused' }] },
     { items: [{ number: 8, status: 'running', reviewRound: 0 }] },
     { items: [{ number: 8, status: 'running', testFix: -1 }] },
@@ -147,8 +157,8 @@ test('expiry crossing invalidates the request and suspended time freezes only on
   for (const changes of [
     { suspended: 'paused', suspendedAt: now }, { suspended: 'stopped', suspendedAt: now },
     { recoveryInProgress: true }, { deadline: now },
-    { items: [{ number: 3, checkpoint: { step: 'triage' }, status: 'paused' }] },
-    { items: [{ number: 3, checkpoint: { step: 'triage' }, status: 'stopped' }] },
+    { items: [{ ...triage, status: 'paused' }] },
+    { items: [{ ...triage, status: 'stopped' }] },
   ]) {
     const prior = { ...r, ...changes };
     assert.equal(state(prior).auto, false);
@@ -161,7 +171,10 @@ test('expiry crossing invalidates the request and suspended time freezes only on
 test('automatic recovery rotates once and retains counters, stop-after and limits', () => {
   const read = () => 'after';
   const r = saved();
-  r.items.push({ number: 3, status: 'running', checkpoint: { step: 'review' },
+  const head = 'd'.repeat(40);
+  r.items.push({ ...triage, head, pr: 42, stage: 'review', round: 4,
+    checkpoint: { ...triage.checkpoint, step: 'review' },
+    ci: { head, state: 'passed', steps: settings.checks.map(s => 'npm run ' + s) },
     reviewRound: 2, testFix: 2, reviewGuard: { requests: 2 } });
   const before = structuredClone(r);
   const recovered = checkLaunch(request(r, 'recover', read), r, read, now + 1000);
@@ -185,7 +198,7 @@ test('writer lock serializes admission and a crash on either side of rename cann
     import { join } from 'node:path';
     import { fixture, stateDir } from './settings.mjs';
     import { beginLaunch } from './runner.mjs';
-    import { claimWriter, lastRun, commands } from './reporter.mjs';
+    import { claimWriter, lastRun, commands, requestControl } from './reporter.mjs';
     assert(fixture && stateDir.startsWith(process.env.HOME + '/'));
     fs.mkdirSync(stateDir, { recursive: true });
     const { phase, report, config } = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -200,6 +213,16 @@ test('writer lock serializes admission and a crash on either side of rename cann
       const unlock = claimWriter(stateDir);
       try { assert.throws(admit, /exclusive/); } finally { unlock(); }
       assert.throws(() => beginLaunch(report.config, new AbortController()), /Resume/);
+      const command = join(stateDir, 'control.json');
+      fs.writeFileSync(command, JSON.stringify({ id: report.session }));
+      assert.throws(admit, /Invalid saved command/);
+      assert.equal(fs.readFileSync(file, 'utf8'), prior);
+      commands.write(report.session, 'after');
+      const bad = { ...report, items: [{ number: 3, status: 'running' }] };
+      fs.writeFileSync(file, JSON.stringify(bad));
+      assert.throws(admit, /Invalid saved items/);
+      assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(bad));
+      fs.writeFileSync(file, prior);
     } else if (phase === 'replay') {
       const current = lastRun();
       assert.notEqual(current.session, report.session);
@@ -209,6 +232,8 @@ test('writer lock serializes admission and a crash on either side of rename cann
       const rename = fs.renameSync;
       fs.renameSync = (src, dest) => {
         assert.equal(dest, file);
+        assert.throws(() => requestControl('stop', report.session), /controls busy/);
+        assert.equal(commands.read(report.session), 'after');
         assert.throws(() => claimWriter(stateDir), /exclusive/);
         if (phase === 'before') process.exit(71);
         if (phase === 'failure') throw Error('simulated write failure');
@@ -224,6 +249,7 @@ test('writer lock serializes admission and a crash on either side of rename cann
     claimWriter(stateDir)();
   `;
   const report = saved();
+  report.items.push(selected);
   const config = request(report, 'resume', () => 'after');
   for (const [phase, expected] of [['setup', 0], ['failure', 0], ['before', 71], ['after', 72], ['replay', 0]]) {
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
@@ -232,4 +258,45 @@ test('writer lock serializes admission and a crash on either side of rename cann
     });
     assert.equal(child.status, expected, phase + ' ' + child.stderr);
   }
+});
+
+test('private session saves retain Inbox identity, reject stale control and keep self recovery manual', (t) => {
+  const probe = `
+    import assert from 'node:assert/strict';
+    import { fixture, settings, stateDir } from './settings.mjs';
+    assert(fixture && stateDir.startsWith(process.env.HOME + '/'));
+    Object.assign(settings, { delivery: 'local', slack: undefined, merge: false, selfDevelopment: true });
+    const { beginLaunch } = await import('./runner.mjs');
+    const { localInbox } = await import('./inbox.mjs');
+    const { options } = await import('./options.mjs');
+    const { lastRun, requestControl, commands } = await import('./reporter.mjs');
+    const { checkpointKey, checkpointStatus } = await import('./run-controls.mjs');
+    assert.equal(localInbox, true);
+    const admit = args => beginLaunch(options(args), new AbortController(), () => assert.fail('stage started'));
+    const first = admit([]);
+    first.release();
+    const old = lastRun();
+    assert.equal(old.messageVersion, 1);
+    assert.ok(old.runId);
+    const state = checkpointStatus(old, false, commands.read);
+    assert.equal(state.auto, false);
+    const key = checkpointKey(state);
+    assert.throws(() => admit(['--recover', '--checkpoint', key]), /explicit Resume/);
+    assert.deepEqual(lastRun(), old);
+    const next = admit(['--resume', '--checkpoint', key]);
+    try {
+      assert.equal(lastRun().runId, old.runId);
+      assert.notEqual(lastRun().session, old.session);
+      assert.throws(() => requestControl('stop', old.session), /changed/);
+      requestControl('stop', next.report.session);
+      assert.equal(commands.read(next.report.session), 'stop');
+    } finally {
+      next.release();
+    }
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
+    cwd: import.meta.dirname, env: { HOME: disposable(t), NODE_TEST_CONTEXT: 'child-v8' },
+    encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(child.status, 0, child.stderr);
 });

@@ -5,23 +5,28 @@ import { identified, validId } from './message-ids.mjs';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { options } from './options.mjs';
-import { check } from './github.mjs';
+import { check, passedLocally } from './github.mjs';
+import { stoppedReview } from './review-snapshot.mjs';
 
 export const protocol = 1;
 const minute = 60000;
+const actions = new Set(['stop', 'pause', 'after', 'continue']);
 export function intentFile(dir) {
   const path = join(dir, 'control.json');
   return {
     read(id) {
       try {
         const cmd = JSON.parse(readFileSync(path, 'utf8'));
-        if (cmd.id === id) return cmd.action;
+        check(typeof cmd?.id === 'string' && cmd.id, 'Invalid saved command');
+        if (cmd.id !== id) return;
+        check(actions.has(cmd.action), 'Invalid saved command');
+        return cmd.action;
       } catch (e) {
         if (e.code !== 'ENOENT') throw e;
       }
     },
     write(id, action) {
-      check(id && ['pause', 'after', 'continue', 'stop'].includes(action), 'Invalid run command');
+      check(id && actions.has(action), 'Invalid run command');
       const tmp = path + '.' + process.pid;
       writeFileSync(tmp, JSON.stringify({ id, action }), { mode: 0o600 });
       renameSync(tmp, path);
@@ -33,7 +38,7 @@ export function controlStatus(report, live, read, now = Date.now()) {
   if (report?.protocol !== protocol || report.finished) return { mode: live ? 'legacy' : 'idle' };
   const id = report.session;
   const action = read(id);
-  check(action === undefined || ['stop', 'pause', 'after', 'continue'].includes(action), 'Invalid saved command');
+  check(action === undefined || actions.has(action), 'Invalid saved command');
   const cmd = action ?? (report.stopAfterIssue ? 'after' : undefined);
   if (live)
     return {
@@ -51,7 +56,8 @@ export function controlStatus(report, live, read, now = Date.now()) {
     id,
     mode,
     number: unfinished(report)?.number,
-    auto: mode === 'interrupted' && report.suspendedAt === undefined && remaining > 0 && !report.recoveryInProgress,
+    auto: !settings.selfDevelopment && mode === 'interrupted' && report.suspendedAt === undefined &&
+      remaining > 0 && !report.recoveryInProgress,
     // Bind the display to the persisted snapshot, pending command and expiry
     // boundary. A ticking positive remainder must not invalidate a click.
     version: createHash('sha256').update(JSON.stringify([report, cmd, remaining <= 0])).digest('hex'),
@@ -107,6 +113,56 @@ const steps = new Set([
   'draft', 'update', 'recheck', 'rechecked', 'local', 'checked', 'review', 'verdict', 'merge', 'merged',
 ]);
 
+const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const revision = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const present = value => typeof value === 'string' && value.length > 0;
+const validHandoffs = item => item.handoffs === undefined ||
+  (Array.isArray(item.handoffs) && item.handoffs.every(h => present(h?.body)));
+
+// Check static evidence before the session switch. Live issue, workspace,
+// permission and PR checks still belong to the individual workflow steps.
+function validPending(item, config) {
+  const cp = item.checkpoint;
+  const step = cp === undefined ? 'claim' : cp?.step;
+  if (!steps.has(step)) return false;
+  const refusal = step === 'guard-rejected' || (step === 'architecture' && !item.path);
+  if ((refusal || step === 'architecture') && !settings.localIssues) return false;
+  if (step === 'claim' || step === 'triage' || refusal) {
+    const claim = item.claim;
+    if (!hash(claim?.issue) || !hash(claim.scope) || !present(claim.authorization) ||
+        (cp?.scope !== undefined && cp.scope !== claim.scope)) return false;
+    if (cp?.transition && (cp.transition.from !== 'ready' ||
+        cp.transition.to !== (refusal ? 'blocked' : 'running') ||
+        cp.transition.authorization !== claim.authorization)) return false;
+    if (step === 'claim') return item.stage === 'claim';
+    if (refusal) return true;
+  }
+  if (cp.authorized !== true || !hash(cp.scope) || !present(item.path) ||
+      !present(item.branch) || !revision(item.base)) return false;
+  if (step === 'triage' || step === 'architecture') return true;
+  const result = cp.result;
+  if (['decision', 'publish', 'draft', 'local-report', 'rechecked', 'verdict'].includes(step) &&
+      !present(result?.report)) return false;
+  if (step === 'decision') return ['READY', 'NEEDS_CLARIFICATION'].includes(result.status);
+  if (step === 'verdict' && !['APPROVE', 'REQUEST_CHANGES'].includes(result.status)) return false;
+  if (step === 'rechecked' && result.status !== 'FIXES') return false;
+  if (!Number.isSafeInteger(item.round) || item.round < 1 ||
+      item.reviewRound === undefined || item.testFix === undefined) return false;
+  if (['publish', 'draft', 'local-report'].includes(step) &&
+      result.status !== (item.round > 1 ? 'FIXES' : 'IMPLEMENTED')) return false;
+  if (step === 'code' || step === 'publish') return true;
+  if (!revision(item.head)) return false;
+  if (step === 'draft') return settings.delivery === 'direct';
+  if (step === 'local-report') return settings.delivery === 'local';
+  if (settings.delivery === 'direct' && (!Number.isSafeInteger(item.pr) || item.pr <= 0)) return false;
+  if (['update', 'recheck', 'rechecked'].includes(step) && !revision(cp.prior?.head)) return false;
+  if (step === 'checked' && item.ci?.head !== item.head) return false;
+  if (['review', 'verdict', 'merge', 'merged'].includes(step) && !passedLocally(item)) return false;
+  if (step === 'merge' || step === 'merged')
+    return config.autoMerge && cp.result?.status === 'APPROVE' && (step !== 'merged' || revision(item.merge));
+  return true;
+}
+
 function validItem(item, last, config) {
   if (!Number.isSafeInteger(item?.number) || item.number <= 0 ||
       (config.resumeIssue && item.number !== config.resumeIssue)) return false;
@@ -115,14 +171,10 @@ function validItem(item, last, config) {
     return false;
   if (item.reviewRound !== undefined && (!Number.isSafeInteger(item.reviewRound) ||
       item.reviewRound < 1 || item.reviewRound > config.maxRounds)) return false;
-  if (item.checkpoint !== undefined) {
-    const step = item.checkpoint?.step;
-    if (!last || !steps.has(step) || (terminal.has(item.status) && item.status !== 'blocked')) return false;
-    if ((step === 'merge' || step === 'merged') && !config.autoMerge) return false;
-    if (step === 'draft' && settings.delivery !== 'direct') return false;
-    if (step === 'local-report' && settings.delivery !== 'local') return false;
-  }
-  return terminal.has(item.status) || (last && ['running', 'stopped', 'paused'].includes(item.status));
+  if (!validHandoffs(item)) return false;
+  if (terminal.has(item.status) && item.checkpoint === undefined) return true;
+  return last && ['running', 'stopped', 'paused', 'blocked'].includes(item.status) &&
+    validPending(item, config);
 }
 
 // Dashboard and runner share the same admission rules. A missing file is
@@ -136,7 +188,10 @@ export function checkpointStatus(report, live, read, now = Date.now()) {
     // Completed history can belong to an older binding. It is never resumed.
     check(timestamp(report.finished) && Date.parse(report.finished) >= start && Date.parse(report.finished) <= now &&
       report.suspended === undefined && report.suspendedAt === undefined &&
-      report.items.every(i => terminal.has(i?.status) && i.checkpoint === undefined),
+      report.items.every(i => Number.isSafeInteger(i?.number) && i.number > 0 &&
+        i.checkpoint === undefined && validHandoffs(i) &&
+        (terminal.has(i.status) || (report.protocol === undefined && report.session === undefined &&
+          stoppedReview(i, i.number)))),
       'Invalid finished checkpoint');
     return controlStatus(undefined, live, read, now);
   }
@@ -154,7 +209,8 @@ export function checkpointStatus(report, live, read, now = Date.now()) {
   check(report.deadline - (paused ? report.suspendedAt : now) <= config.maxHours * 3600000 + 1000,
     'Invalid remaining runtime');
   check(settings.delivery !== 'local' || localReport(report), 'Invalid local checkpoint');
-  check(Array.isArray(report.skipped) && report.skipped.every(row => Number.isSafeInteger(row?.number)) &&
+  check(Array.isArray(report.skipped) && report.skipped.every(row => Number.isSafeInteger(row?.number) &&
+      row.number > 0 && (row.claimRefused === undefined || row.claimRefused === true)) &&
     (report.events === undefined || Array.isArray(report.events)) &&
     report.items.length <= config.maxIssues &&
     report.items.every((item, index) => validItem(item, index === report.items.length - 1, config)),

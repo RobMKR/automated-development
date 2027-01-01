@@ -12,10 +12,10 @@ import { slack, slackTeam, slackChannel, provisionEnv, readSlackSettings, sendTh
 import { slackThreads, threadMessage } from './slack-threads.mjs';
 import { passedLocally, Github, verifyPR, verifyVerdict, cleanReport, web, repo } from './github.mjs';
 import { captureClaim, processIssue } from './workflow.mjs';
-import { reportSaver, restoreReview } from './runner.mjs';
+import { reportSaver, restoreReview, checkLaunch } from './runner.mjs';
 import { allowedFile } from './workspace.mjs';
 import { prepareReview, prepareRebase, queueRebase, withRebases, consumePin } from './resume-issue.mjs';
-import { restoredConfig } from './run-controls.mjs';
+import { restoredConfig, checkpointStatus } from './run-controls.mjs';
 import { startArgs, serverFor, issueView, launchArgs } from './dashboard.mjs';
 
 const issue = (n, priority = 1) => ({
@@ -438,7 +438,7 @@ test('dashboard rejects foreign origins, missing markers and invalid run argumen
     server.close();
   }
 });
-function fixture(verdicts, autoMerge = true, maxRounds = config.maxRounds) {
+function fixture(verdicts, autoMerge = true, maxRounds = config.maxRounds, merge = 'squash') {
   const i = issue(11),
     item = { number: 11 },
     notes = [],
@@ -499,12 +499,12 @@ function fixture(verdicts, autoMerge = true, maxRounds = config.maxRounds) {
       assert.equal(body.merge_method, 'squash');
       assert.equal(pr.draft, false);
       pr.merged = true;
-      pr.merge_commit_sha = 'squash';
+      pr.merge_commit_sha = merge;
       i.state = 'closed';
       commits.push(item.head);
-      return { merged: true, sha: 'squash' };
+      return { merged: true, sha: merge };
     }
-    if (path === 'commits/main') return { sha: 'squash' };
+    if (path === 'commits/main') return { sha: merge };
     throw Error('Unexpected call ' + path);
   };
   gh.pr = async () => ({ ...pr, head: { ...pr.head, sha: item.head } });
@@ -1216,6 +1216,41 @@ function interruptAt(f, step) {
     /Pause requested/,
   );
 }
+
+test('a finished legacy stopped review allows Start and targeted PR recovery only as history', async () => {
+  const { item } = await archivedFixture();
+  const time = new Date().toISOString();
+  const prior = JSON.parse(JSON.stringify({ started: time, finished: time, items: [item] }));
+  const read = () => undefined;
+  assert.equal(checkpointStatus(prior, false, read).mode, 'idle');
+  for (const args of [[], ['--resume-issue', '11@' + item.head]])
+    assert.deepEqual(checkLaunch(options(args), prior, read).items, []);
+  assert.throws(() => checkLaunch(options(['--resume']), prior, read), /No suspended/);
+  assert.throws(() => checkLaunch(config, { ...prior, protocol: 1 }, read), /finished/);
+  prior.items[0].handoffs = [];
+  assert.throws(() => checkLaunch(config, prior, read), /finished/);
+});
+
+test('admission accepts serialized saves across a complete fixture including interrupted delivery', async () => {
+  const f = fixture(['READY', 'IMPLEMENTED', 'APPROVE'], true, config.maxRounds, 'e'.repeat(40));
+  const read = () => undefined;
+  const report = checkLaunch(config, undefined, read);
+  Object.assign(f.item, { status: 'running', stage: 'claim' });
+  report.items.push(f.item);
+  const create = f.workspace.create;
+  f.workspace.create = item => { create(item); item.path = '/fixture'; };
+  const steps = new Set();
+  await f.start({
+    save() {
+      const snapshot = JSON.parse(JSON.stringify(report));
+      const step = snapshot.items[0].checkpoint?.step;
+      steps.add(step);
+      assert.equal(checkpointStatus(snapshot, false, read).mode, 'interrupted', step);
+    },
+  });
+  for (const step of ['claim', 'triage', 'decision', 'code', 'publish', 'draft',
+    'local', 'checked', 'review', 'verdict', 'merge', 'merged']) assert.ok(steps.has(step), step);
+});
 
 test('restart at each stage uses one draft, one set of comments and a single approved merge', async () => {
   for (const step of ['triage', 'code', 'local', 'checked', 'review', 'merge']) {

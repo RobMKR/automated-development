@@ -320,18 +320,14 @@ export function checkLaunch(config, prior, read = commands.read, now = Date.now(
 // Keep admission and the first atomic save separate from batch error handling.
 // A failed launch must never finalize or overwrite the previous session.
 export function beginLaunch(config, control, onStage) {
-  let report;
-  const release = acquire(control, () => report?.session);
-  try {
+  let report, save;
+  const release = acquire(control, () => report?.session, () => {
     report = checkLaunch(config, lastRun());
     const checkpoint = localInbox ? localSave(report, persist) : () => persist(report);
-    const save = reportSaver(report, checkpoint, onStage);
+    save = reportSaver(report, checkpoint, onStage);
     save();
-    return { report, save, release };
-  } catch (error) {
-    release();
-    throw error;
-  }
+  });
+  return { report, save, release };
 }
 
 async function main(config) {

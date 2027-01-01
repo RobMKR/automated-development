@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { constants, openSync, closeSync, fstatSync } from 'node:fs';
 import { parseEnv } from 'node:util';
-import { claimWriter } from './writer.mjs';
+import { claimWriter, withControlLock } from './writer.mjs';
 import { check, web } from './github.mjs';
 import { controlStatus, intentFile, protocol } from './run-controls.mjs';
 import { threadMessage } from './slack-threads.mjs';
@@ -79,6 +79,9 @@ export function lastRun() {
   }
 }
 export function requestControl(action, id) {
+  return withControlLock(home, () => sendControl(action, id));
+}
+function sendControl(action, id) {
   check(running(), 'No active local run');
   const report = latest();
   if (report.protocol !== protocol) {
@@ -95,14 +98,18 @@ export function requestControl(action, id) {
 }
 // SQLite releases the exclusive lock even on a crash. Keep the PID marker for
 // controls and compatibility with existing dashboard processes.
-export function acquire(control, current = () => undefined) {
+export function acquire(control, current = () => undefined, initialize = () => {}) {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const unlock = claimWriter(home);
   try {
-    check(!running(), 'Another Automation run is active');
-    if (existsSync(lock)) unlinkSync(lock);
-    writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
-    if (existsSync(stopFile)) unlinkSync(stopFile);
+    withControlLock(home, () => {
+      check(!running(), 'Another Automation run is active');
+      if (existsSync(lock)) unlinkSync(lock);
+      if (existsSync(stopFile)) unlinkSync(stopFile);
+      initialize();
+      // Publish the PID only when controls can target the new session.
+      writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+    });
   } catch (error) {
     unlock();
     throw error;

@@ -38,12 +38,17 @@ function continuesDependency(line) {
   // declarations below must have balanced delimiters.
   const text = line.replace(/[*_`]/g, '').trim();
   if (/^[,;]/.test(text)) return true;
-  const ref = text.replace(/^(?:(?:and|or)\b(?!\s*\/)|&)\s*(?:issues?\b(?!\s*\/)\s*)?/i, '');
+  // An owner can itself be named "and", "or" or "issues". Test each
+  // interpretation instead of discarding part of a repository name.
+  const tail = text.replace(/^(?:(?:and|or)\b|&)\s*/i, '');
+  const ref = tail === text ? tail : tail.replace(/^issues?\b\s*/i, '');
   if (ref !== text && (!ref || ref.startsWith('#'))) return true;
-  if (/^(?:[^\s/#]+\s*\/\s*[^\s/#]+\s*)?#\s*\d/.test(ref.replace(/^[[(<]+/, ''))) return true;
-  // Check the destination of a descriptive link, including relative paths.
-  const path = ref.replace(/^\[[^\]]*\]\(\s*/, '').replace(/^[(<]+/, '');
-  return /^(?:\S*\/)?(?:issues|pull)\/\d/i.test(path);
+  return [text, tail, ref].some(candidate => {
+    if (/^(?:[^\s/#]+\s*\/\s*[^\s/#]+\s*)?#\s*\d/.test(candidate.replace(/^[[(<]+/, ''))) return true;
+    // Check the destination of a descriptive link, including relative paths.
+    const path = candidate.replace(/^\[[^\]]*\]\(\s*/, '').replace(/^[(<]+/, '');
+    return /^(?:\S*\/)?(?:issues|pull)\/\d/i.test(path);
+  });
 }
 
 export function dependencies(body) {

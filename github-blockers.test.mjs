@@ -204,7 +204,8 @@ test('a twelve-issue queue leaves only the four independent tasks eligible', asy
 test('malformed wrapped foreign references never authorize a partial completed list', async () => {
   for (const newline of ['\n', '\r\n', '\r']) {
     for (const tail of ['and example/mobile #4', 'or example/mobile# 4', '- example / mobile #4',
-      'and issues/mobile#4', 'or/mobile#4', 'and issue/mobile#4', 'and/mobile#4']) {
+      'and /org/repo/issues/4', 'or issue /org/repo/pull/4', 'and issues/mobile#4', 'or/mobile#4', 'and issue/mobile#4', 'and/mobile#4']) {
+      assert.throws(() => dependencies('Depends on #3' + newline + tail), /Invalid dependency/);
       const f = fixture('Blocked by #3' + newline + tail, [], [done(task(3))]);
       const rows = await f.gh.issues();
       assert.equal(select(rows).ready.length, 0);
